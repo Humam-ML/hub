@@ -15,7 +15,7 @@ const S = {
   folder: null, hqFilter: 'all', temp: null,
 };
 // Upload panel state (one panel at a time: inline on My space, or in the dialog).
-const U = { host: null, title: '', lock: false, scope: 'private', deptId: null, recipients: new Set(), files: [], busy: false };
+const U = { host: null, title: '', lock: false, scope: 'private', deptId: null, label: '', recipients: new Set(), files: [], busy: false };
 
 // ------------------------------------------------------------------ helpers
 
@@ -26,6 +26,7 @@ const userName = (id) => userById(id)?.full_name ?? 'Unknown user';
 const deptName = (id) => deptById(id)?.name ?? '';
 const isSuper = () => S.me && (S.me.role === 'hq' || S.me.role === 'admin');
 const isAdmin = () => S.me && S.me.role === 'admin';
+const isDesigner = () => S.me && S.me.role === 'designer';
 const superUser = (u) => u && (u.role === 'hq' || u.role === 'admin');
 const canManage = (f) => isSuper() || f.owner_id === S.me.id;
 const live = () => S.files.filter((f) => !f.deleted_at);
@@ -108,6 +109,7 @@ function visibilityLabel(f) {
   if (f.scope === 'private') return 'You and HQ';
   if (f.scope === 'dept_member') return `Everyone in ${deptName(f.department_id)}`;
   if (f.scope === 'dept_hq') return `${deptName(f.department_id)} · From HQ`;
+  if (f.scope === 'dept_design') return `${deptName(f.department_id)} · Designs${f.folder_label ? ` · ${f.folder_label}` : ''}`;
   const names = recipientsOf(f.id).map(userName);
   return `Sent to ${names.slice(0, 2).join(', ')}${names.length > 2 ? ` +${names.length - 2}` : ''}`;
 }
@@ -123,6 +125,7 @@ function openedLabel(f) {
 function wasIn(f) {
   const owner = userName(f.owner_id);
   if (f.scope === 'dept_hq') return `${deptName(f.department_id)} · From HQ`;
+  if (f.scope === 'dept_design') return `${deptName(f.department_id)} · Designs`;
   if (f.scope === 'dept_member') return `${deptName(f.department_id)} · ${owner}`;
   if (f.scope === 'direct') return `Sent files · ${owner}`;
   return `My space · ${owner}`;
@@ -170,9 +173,9 @@ function shell(content) {
       <div class="nav"><div class="nav-title">Departments</div>${S.depts.map((d) => link(`#/dept/${d.id}`, d.name, I.folder)).join('')}</div>
       ${isAdmin() ? `<div class="nav"><div class="nav-title">Admin</div>${link('#/admin', 'Users', I.users)}</div>` : ''}`;
   } else {
-    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${link(`#/dept/${me.department_id}`, `${deptName(me.department_id)} shared`, I.folder)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
+    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${link(`#/dept/${me.department_id}`, `${deptName(me.department_id)} shared`, I.folder)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
   }
-  const roleLabel = me.role === 'admin' ? 'Admin' : me.role === 'hq' ? 'HQ' : (me.job_title || deptName(me.department_id));
+  const roleLabel = me.role === 'admin' ? 'Admin' : me.role === 'hq' ? 'HQ' : (me.job_title || (me.role === 'designer' ? 'Designer' : deptName(me.department_id)));
   return `<div class="shell"><nav class="side" aria-label="Main">
     <div class="brand"><img src="assets/logo-colour.png" alt="Qimma Scientific Bureau"><span>Hub</span></div>
     ${nav}
@@ -189,12 +192,14 @@ function viewDept(deptId) {
   const files = live().filter((f) => f.department_id === deptId);
   const fromHq = files.filter((f) => f.scope === 'dept_hq');
   const team = files.filter((f) => f.scope === 'dept_member');
+  const designs = files.filter((f) => f.scope === 'dept_design');
   const members = S.users.filter((u) => u.department_id === deptId && u.is_active);
   if (S.folder && !members.some((m) => m.id === S.folder)) S.folder = null;
   const shown = S.folder ? team.filter((f) => f.owner_id === S.folder) : team;
   const cols = 'minmax(0,2.6fr) minmax(0,1.5fr) 110px 80px 190px';
 
   const hqRows = fromHq.map((f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(userName(f.owner_id))} <span class="tag">HQ</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const designRows = designs.map((f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="cut muted">${esc(userName(f.owner_id))}</div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const teamRows = shown.map((f) => `<div>${fileCell(f)}</div><div class="who"><span class="avatar sm">${esc(initials(userName(f.owner_id)))}</span><span class="cut">${esc(userName(f.owner_id))}</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const folders = members.map((u) => {
     const own = team.filter((f) => f.owner_id === u.id);
@@ -211,6 +216,8 @@ function viewDept(deptId) {
       </div></div>
     <section class="card"><div class="card-head"><h2>From HQ</h2><div class="small muted">Only HQ can add or remove files here</div></div>
       ${table(cols, ['File', 'Uploaded by', 'Date', 'Size', ''], hqRows, 'HQ has not shared any files with this department yet.')}</section>
+    <section class="card"><div class="card-head"><h2>Designs</h2><div class="small muted">Only the designer can add files here</div></div>
+      ${table('minmax(0,2.4fr) minmax(0,1.1fr) minmax(0,1.1fr) 110px 80px 190px', ['File', 'Folder', 'Designer', 'Date', 'Size', ''], designRows, 'No designs have been delivered to this department yet.')}</section>
     <section><div class="card-head" style="padding:0 0 14px"><h2>Team folders</h2><div class="small muted">Each manager uploads into the folder with their name, so the sender is always clear</div></div>
       <div class="folders">${folders || '<div class="muted">No managers in this department yet.</div>'}</div></section>
     <section class="card"><div class="card-head"><h2>${S.folder ? `${esc(userName(S.folder))}'s folder` : 'Latest from the team'}</h2>${S.folder ? '<button type="button" class="linkish" data-act="folder" data-id="">Show all folders</button>' : '<div class="small muted">Newest uploads across all team folders</div>'}</div>
@@ -231,6 +238,18 @@ function viewMy() {
       <section class="card"><div class="card-head"><h2>Sent to you</h2><div class="small muted">From HQ and colleagues · download only</div></div>${table(cols, ['File', 'Date', 'Size', ''], inboxRows, 'Nobody has sent you a file yet.')}</section>
       <section class="card"><div class="card-head"><h2>My uploads</h2><div class="small muted">Shows who can see each file and whether it was opened</div></div>${table(cols, ['File', 'Date', 'Size', ''], mineRows, 'You have not uploaded anything yet.')}</section>
     </div><section class="card pad col-side"><div class="uploader" id="uploader-inline"></div></section></div>`);
+}
+
+function viewDesigns() {
+  if (!isDesigner()) return viewNotFound();
+  const mine = live().filter((f) => f.owner_id === S.me.id && f.scope === 'dept_design');
+  const cards = S.depts.map((d) => `<div class="dept"><strong>${esc(d.name)}</strong><span class="small muted">${plural(mine.filter((f) => f.department_id === d.id).length, 'design')} delivered</span><button type="button" class="btn foot" data-act="upload" data-scope="dept_design" data-dept="${d.id}">${I.upload}Upload designs</button></div>`).join('');
+  const rows = mine.map((f) => `<div>${fileCell(f, openedLabel(f))}</div><div class="cut muted">${esc(deptName(f.department_id))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  return shell(`
+    <div class="head-text"><div class="eyebrow">${esc(S.me.full_name)}</div><h1>Designs</h1><div class="muted">Upload finished work into a department's Designs area. Only you can add files there; that department and HQ can download them.</div></div>
+    <div class="depts">${cards}</div>
+    <section class="card"><div class="card-head"><h2>Your deliveries</h2><div class="small muted">Shows whether each file was opened</div></div>
+      ${table('minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) 96px 72px 190px', ['File', 'Department', 'Folder', 'Date', 'Size', ''], rows, 'You have not delivered any designs yet.')}</section>`);
 }
 
 function viewOverview() {
@@ -299,7 +318,7 @@ function viewBin() {
 function viewAdmin() {
   if (!isAdmin()) return viewNotFound();
   const storage = (id) => S.files.filter((f) => f.owner_id === id).reduce((sum, f) => sum + Number(f.size_bytes || 0), 0);
-  const roleName = { manager: 'Manager', hq: 'HQ super-user', admin: 'Admin' };
+  const roleName = { manager: 'Manager', hq: 'HQ super-user', admin: 'Admin', designer: 'Designer' };
   const rows = S.users.map((u) => {
     const status = !u.is_active ? ['off', 'Deactivated'] : u.must_change_password ? ['temp', 'Temporary password'] : ['', 'Active'];
     return `<div class="fn"><span class="nm">${esc(u.full_name)}</span><span class="meta">${esc(u.email)}</span></div><div class="cut muted">${esc(deptName(u.department_id))}</div><div class="muted">${esc(roleName[u.role])}</div><div><span class="status ${status[0]}">${status[1]}</span></div><div class="muted">${fmtSize(storage(u.id))}</div>
@@ -315,10 +334,10 @@ function viewAdmin() {
         <div class="field" style="flex-basis:200px"><label for="au-email">Email</label><input class="input" id="au-email" type="email" required autocomplete="off"></div>
         <div class="field"><label for="au-title">Job title</label><input class="input" id="au-title" maxlength="120" autocomplete="off"></div>
         <div class="field"><label for="au-dept">Department</label><select class="input" id="au-dept">${S.depts.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></div>
-        <div class="field"><label for="au-role">Role</label><select class="input" id="au-role"><option value="manager">Manager</option><option value="hq">HQ super-user</option><option value="admin">Admin</option></select></div>
+        <div class="field"><label for="au-role">Role</label><select class="input" id="au-role"><option value="manager">Manager</option><option value="designer">Designer</option><option value="hq">HQ super-user</option><option value="admin">Admin</option></select></div>
         <button type="submit" class="btn primary">Create user</button>
       </form>
-      <div class="small muted">Creating a user shows a temporary password once for you to send. HQ super-users can see and delete every file.</div></section>
+      <div class="small muted">Creating a user shows a temporary password once for you to send. HQ super-users can see and delete every file. Designers can upload into every department's Designs area.</div></section>
     <section class="card"><div class="card-head"><h2>All users</h2><div class="small muted">${plural(S.users.length, 'user')}</div></div>
       ${table('minmax(0,1.6fr) minmax(0,1fr) 110px 150px 76px 232px', ['User', 'Department', 'Role', 'Status', 'Storage', ''], rows, 'No users yet.')}</section>
     <section class="card pad"><div class="dept-list"><h2 style="margin-right:8px">Departments</h2>${S.depts.map((d) => `<span class="dept-pill">${esc(d.name)}</span>`).join('')}<button type="button" class="btn dashed" style="border-radius:999px" data-act="add-dept">+ Add department</button></div></section>`);
@@ -363,11 +382,12 @@ function render() {
   if (!S.me) return viewSignIn();
   if (S.me.must_change_password) return viewSetPassword();
   const parts = (location.hash || '#/').replace(/^#\/?/, '').split('/').filter(Boolean);
-  if (!parts.length) { location.replace(isSuper() ? '#/overview' : `#/dept/${S.me.department_id}`); return; }
+  if (!parts.length) { location.replace(isSuper() ? '#/overview' : isDesigner() ? '#/designs' : `#/dept/${S.me.department_id}`); return; }
   let html;
   if (parts[0] === 'dept') html = viewDept(parts[1]);
   else if (parts[0] === 'my') html = viewMy();
   else if (parts[0] === 'overview') html = viewOverview();
+  else if (parts[0] === 'designs') html = viewDesigns();
   else if (parts[0] === 'user') html = viewUser(parts[1]);
   else if (parts[0] === 'bin') html = viewBin();
   else if (parts[0] === 'admin') html = viewAdmin();
@@ -386,7 +406,7 @@ async function refresh() {
 
 function resetUploader(opts) {
   if (U.busy) return;
-  Object.assign(U, { host: null, title: 'Upload', lock: false, scope: 'private', deptId: null, files: [] }, opts);
+  Object.assign(U, { host: null, title: 'Upload', lock: false, scope: 'private', deptId: null, label: '', files: [] }, opts);
   U.recipients = new Set(opts.recipients ?? []);
 }
 
@@ -406,11 +426,13 @@ function renderUploader() {
   const picker = U.scope !== 'direct' ? '' : `<div class="picker"><label class="label" for="up-q">Send to</label>
     <div class="picked">${[...U.recipients].map((id) => `<button type="button" class="person" data-remove="${id}" aria-label="Remove ${esc(userName(id))}"${U.busy ? ' disabled' : ''}>${esc(userName(id))} · ${esc(deptName(userById(id)?.department_id))}${I.x}</button>`).join('')}</div>
     <input class="input" id="up-q" type="text" placeholder="Type a name to add someone" autocomplete="off"${U.busy ? ' disabled' : ''}><div class="suggest" id="up-sug"></div></div>`;
+  const labels = [...new Set(S.files.filter((f) => f.scope === 'dept_design' && f.department_id === U.deptId && f.folder_label).map((f) => f.folder_label))];
+  const labelField = U.scope !== 'dept_design' ? '' : `<div class="field"><label for="up-label">Folder name (optional)</label><input class="input" id="up-label" maxlength="60" list="up-labels" autocomplete="off" placeholder="For example: Ramadan campaign" value="${esc(U.label)}"${U.busy ? ' disabled' : ''}><datalist id="up-labels">${labels.map((l) => `<option value="${esc(l)}"></option>`).join('')}</datalist></div>`;
   const list = U.files.map((f, i) => `<div class="upfile"><span class="cut">${esc(f.file.name)} <span class="muted">· ${fmtSize(f.file.size)}</span></span><span class="muted" id="up-s-${i}">${esc(f.state)}</span><div class="bar"><i id="up-b-${i}" style="width:${f.pct}%"></i></div></div>`).join('');
-  const lockNote = !U.lock ? '' : `<div class="notice">${I.lock}<span>${esc(U.scope === 'dept_hq' ? `Everyone in ${deptName(U.deptId)} and HQ will see these files under From HQ.` : U.scope === 'dept_member' ? `Everyone in ${myDept} and HQ will see these files in your folder.` : 'Only the people you choose, you and HQ will see these files.')}</span></div>`;
+  const lockNote = !U.lock ? '' : `<div class="notice">${I.lock}<span>${esc(U.scope === 'dept_hq' ? `Everyone in ${deptName(U.deptId)} and HQ will see these files under From HQ.` : U.scope === 'dept_design' ? `Everyone in ${deptName(U.deptId)} and HQ can download these files from Designs. Only designers can upload there.` : U.scope === 'dept_member' ? `Everyone in ${myDept} and HQ will see these files in your folder.` : 'Only the people you choose, you and HQ will see these files.')}</span></div>`;
   host.innerHTML = `${U.host === 'dialog' ? '<div class="uploader">' : ''}<h2>${esc(U.title)}</h2>
     <label class="drop" id="up-drop"><input type="file" id="up-input" multiple hidden${U.busy ? ' disabled' : ''}>${svg('<path d="M12 16V5"></path><path d="M7 9l5-5 5 5"></path><path d="M5 20h14"></path>', 28)}<span style="font-weight:500">Drop files here</span><span class="btn">Choose files</span><span class="small muted">No size limit. Large files upload in parts and retry if the connection drops.</span></label>
-    ${list}${lockNote}${scopes}${picker}
+    ${list}${lockNote}${labelField}${scopes}${picker}
     <div class="up-actions"><button type="button" class="btn primary" id="up-go"${U.busy || !U.files.length ? ' disabled' : ''}>${U.busy ? 'Uploading…' : 'Upload'}</button>${U.host === 'dialog' ? `<button type="button" class="btn" id="up-close"${U.busy ? ' disabled' : ''}>Close</button>` : ''}</div>${U.host === 'dialog' ? '</div>' : ''}`;
 
   const addFiles = (fileList) => { if (U.busy) return; for (const file of fileList) U.files.push({ file, state: 'Ready', pct: 0 }); renderUploader(); };
@@ -431,6 +453,7 @@ function renderUploader() {
       sug.querySelectorAll('[data-add]').forEach((b) => b.addEventListener('click', () => { U.recipients.add(b.dataset.add); renderUploader(); host.querySelector('#up-q')?.focus(); }));
     });
   }
+  host.querySelector('#up-label')?.addEventListener('input', (e) => { U.label = e.target.value; });
   host.querySelector('#up-go').addEventListener('click', runUploads);
   host.querySelector('#up-close')?.addEventListener('click', closeDialog);
 }
@@ -498,7 +521,8 @@ async function runUploads() {
   if (U.busy || !U.files.length) return;
   if (U.scope === 'direct' && !U.recipients.size) { toast('Choose at least one person to send to.', true); return; }
   const options = { scope: U.scope };
-  if (U.scope === 'dept_hq') options.departmentId = U.deptId;
+  if (U.scope === 'dept_hq' || U.scope === 'dept_design') options.departmentId = U.deptId;
+  if (U.scope === 'dept_design' && U.label.trim()) options.folderLabel = U.label.trim();
   if (U.scope === 'direct') options.recipientIds = [...U.recipients];
   U.busy = true;
   renderUploader();
@@ -544,6 +568,7 @@ async function act(el) {
       case 'upload': {
         const scope = el.dataset.scope;
         if (scope === 'dept_hq') openUploadDialog({ title: `Upload for ${deptName(el.dataset.dept)}`, lock: true, scope, deptId: el.dataset.dept });
+        else if (scope === 'dept_design') openUploadDialog({ title: `Upload designs for ${deptName(el.dataset.dept)}`, lock: true, scope, deptId: el.dataset.dept });
         else if (scope === 'dept_member') openUploadDialog({ title: 'Upload to my folder', lock: true, scope });
         else openUploadDialog({ title: 'Send a file', lock: true, scope: 'direct', recipients: el.dataset.user ? [el.dataset.user] : [] });
         break;
