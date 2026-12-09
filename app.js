@@ -8,11 +8,15 @@ const $app = document.getElementById('app');
 const $dlg = document.getElementById('dlg');
 const $toast = document.getElementById('toast');
 const RETENTION_DAYS = 7;
+const ZIP_LIB = 'https://cdn.jsdelivr.net/npm/client-zip@2.6.0/index.js';
+const ZIP_MEMORY_LIMIT = 1024 ** 3; // largest folder zipped in memory when the browser cannot write straight to disk
+const UPLOAD_WORKERS = 3;
+const JUNK = /^(\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 const DAY = 86400000;
 
 const S = {
   user: null, me: null, depts: [], users: [], files: [], recips: [], events: [],
-  folder: null, hqFilter: 'all', temp: null,
+  folder: null, hqFilter: 'all', temp: null, open: new Set(), dl: new Map(),
 };
 // Upload panel state (one panel at a time: inline on My space, or in the dialog).
 const U = { host: null, title: '', lock: false, scope: 'private', deptId: null, label: '', recipients: new Set(), files: [], busy: false };
@@ -96,14 +100,33 @@ async function loadData() {
     fetchAll('hub_file_recipients', [['file_id', true], ['user_id', true]]),
     fetchAll('hub_events', [['id', false]], 5),
   ]);
-  Object.assign(S, { depts, users, files: files.filter((f) => f.status === 'active'), recips, events });
+  const dl = new Map();
+  for (const e of events) if (e.action === 'download' && e.file_id) { if (!dl.has(e.file_id)) dl.set(e.file_id, []); dl.get(e.file_id).push(e); }
+  Object.assign(S, { depts, users, files: files.filter((f) => f.status === 'active'), recips, events, dl });
 }
 
 const recipientsOf = (fileId) => S.recips.filter((r) => r.file_id === fileId).map((r) => r.user_id);
 const sentTo = (userId) => { const ids = new Set(S.recips.filter((r) => r.user_id === userId).map((r) => r.file_id)); return live().filter((f) => f.scope === 'direct' && ids.has(f.id)); };
-const downloadsOf = (fileId) => S.events.filter((e) => e.file_id === fileId && e.action === 'download');
-const openedBy = (fileId, userId) => S.events.some((e) => e.file_id === fileId && e.action === 'download' && e.actor_id === userId);
-const isNewForMe = (f) => f.owner_id !== S.me.id && !openedBy(f.id, S.me.id);
+const downloadsOf = (fileId) => S.dl.get(fileId) ?? [];
+const openedBy = (fileId, userId) => downloadsOf(fileId).some((e) => e.actor_id === userId);
+const partsOf = (f) => (f._bundle ? f._bundle.files : [f]);
+const isNewForMe = (f) => f.owner_id !== S.me.id && !partsOf(f).some((c) => openedBy(c.id, S.me.id));
+
+// Files uploaded together as a folder are shown as one row that can be opened.
+function collapse(files) {
+  const out = [], groups = new Map();
+  for (const f of files) {
+    if (!f.bundle_id) { out.push(f); continue; }
+    let g = groups.get(f.bundle_id);
+    if (!g) { g = { ...f, name: f.bundle_name || 'Folder', size_bytes: 0, _bundle: { id: f.bundle_id, files: [] } }; groups.set(f.bundle_id, g); out.push(g); }
+    g._bundle.files.push(f);
+    g.size_bytes += Number(f.size_bytes || 0);
+    if (f.created_at > g.created_at) g.created_at = f.created_at;
+  }
+  return out;
+}
+const byPath = (a, b) => `${a.rel_dir || ''}/${a.name}`.localeCompare(`${b.rel_dir || ''}/${b.name}`);
+const expand = (files, cells) => collapse(files).flatMap((e) => [cells(e), ...(e._bundle && S.open.has(e._bundle.id) ? [...e._bundle.files].sort(byPath).map((c) => cells({ ...c, _child: true })) : [])]);
 
 function visibilityLabel(f) {
   if (f.scope === 'private') return 'You and HQ';
@@ -115,7 +138,7 @@ function visibilityLabel(f) {
 }
 
 function openedLabel(f) {
-  const others = downloadsOf(f.id).filter((e) => e.actor_id !== f.owner_id);
+  const others = partsOf(f).flatMap((c) => downloadsOf(c.id)).filter((e) => e.actor_id !== f.owner_id).sort((a, b) => b.id - a.id);
   if (!others.length) return 'not opened yet';
   const people = new Set(others.map((e) => e.actor_id));
   const last = others[0];
@@ -150,10 +173,19 @@ const I = {
 // ------------------------------------------------------------------ shared pieces
 
 function fileCell(f, meta = '', showNew = false) {
-  return `<div class="fname"><span class="ext">${esc(extOf(f.name))}</span><span class="fn"><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}</span>${showNew ? '<span class="chip new">New</span>' : ''}</div>`;
+  const chip = showNew ? '<span class="chip new">New</span>' : '';
+  if (f._bundle) {
+    const open = S.open.has(f._bundle.id);
+    return `<div class="fname"><span class="ext dir">${I.folder}</span><span class="fn"><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span><span class="meta"><button type="button" class="linkish" data-act="toggle-bundle" data-id="${f._bundle.id}" aria-expanded="${open}">${open ? 'Hide files' : 'Show files'}</button> · ${plural(f._bundle.files.length, 'file')}${meta ? ` · ${esc(meta)}` : ''}</span></span>${chip}</div>`;
+  }
+  if (f._child) meta = f.rel_dir || '';
+  return `<div class="fname${f._child ? ' child' : ''}"><span class="ext">${esc(extOf(f.name))}</span><span class="fn"><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}</span>${f._child ? '' : chip}</div>`;
 }
 
 function fileActions(f) {
+  if (f._bundle) {
+    return `<div class="acts"><button type="button" class="btn" data-act="download-bundle" data-id="${f._bundle.id}" data-name="${esc(f.name)}">${I.download}Download all</button>${canManage(f) ? `<button type="button" class="btn icon" data-act="delete-bundle" data-id="${f._bundle.id}" aria-label="Delete folder ${esc(f.name)}">${I.trash}</button>` : ''}</div>`;
+  }
   return `<div class="acts"><button type="button" class="btn" data-act="download" data-id="${f.id}">${I.download}Download</button>${canManage(f) ? `<button type="button" class="btn icon" data-act="delete" data-id="${f.id}" aria-label="Delete ${esc(f.name)}">${I.trash}</button>` : ''}</div>`;
 }
 
@@ -165,7 +197,7 @@ function table(cols, headers, rows, emptyText) {
 function shell(content) {
   const me = S.me, route = location.hash || '#/';
   const link = (href, label, icon, extra = '') => `<a href="${href}"${route === href || (href !== '#/' && route.startsWith(href + '/')) ? ' class="on" aria-current="page"' : ''}>${icon}${esc(label)}${extra}</a>`;
-  const newCount = sentTo(me.id).filter(isNewForMe).length;
+  const newCount = collapse(sentTo(me.id)).filter(isNewForMe).length;
   const badge = newCount ? `<span class="chip new count">${newCount} new</span>` : '';
   let nav;
   if (isSuper()) {
@@ -198,9 +230,9 @@ function viewDept(deptId) {
   const shown = S.folder ? team.filter((f) => f.owner_id === S.folder) : team;
   const cols = 'minmax(0,2.6fr) minmax(0,1.5fr) 110px 80px 190px';
 
-  const hqRows = fromHq.map((f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(userName(f.owner_id))} <span class="tag">HQ</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
-  const designRows = designs.map((f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="cut muted">${esc(userName(f.owner_id))}</div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
-  const teamRows = shown.map((f) => `<div>${fileCell(f)}</div><div class="who"><span class="avatar sm">${esc(initials(userName(f.owner_id)))}</span><span class="cut">${esc(userName(f.owner_id))}</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const hqRows = expand(fromHq, (f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(userName(f.owner_id))} <span class="tag">HQ</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const designRows = expand(designs, (f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="cut muted">${esc(userName(f.owner_id))}</div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const teamRows = expand(shown, (f) => `<div>${fileCell(f)}</div><div class="who"><span class="avatar sm">${esc(initials(userName(f.owner_id)))}</span><span class="cut">${esc(userName(f.owner_id))}</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const folders = members.map((u) => {
     const own = team.filter((f) => f.owner_id === u.id);
     const meta = own.length ? `${plural(own.length, 'file')} · last upload ${fmtDate(own[0].created_at).toLowerCase()}` : 'No files yet';
@@ -228,8 +260,8 @@ function viewMy() {
   const me = S.me;
   const inbox = sentTo(me.id);
   const mine = live().filter((f) => f.owner_id === me.id);
-  const inboxRows = inbox.map((f) => { const o = userById(f.owner_id); return `<div>${fileCell(f, `From ${userName(f.owner_id)} · ${superUser(o) ? 'HQ' : deptName(o?.department_id)}`, isNewForMe(f))}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`; });
-  const mineRows = mine.map((f) => `<div>${fileCell(f, `${visibilityLabel(f)} · ${openedLabel(f)}`)}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const inboxRows = expand(inbox, (f) => { const o = userById(f.owner_id); return `<div>${fileCell(f, `From ${userName(f.owner_id)} · ${superUser(o) ? 'HQ' : deptName(o?.department_id)}`, isNewForMe(f))}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`; });
+  const mineRows = expand(mine, (f) => `<div>${fileCell(f, `${visibilityLabel(f)} · ${openedLabel(f)}`)}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const cols = 'minmax(0,1fr) 96px 72px 190px';
   if (U.host !== 'dialog' && U.host !== 'inline') resetUploader({ host: 'inline', title: 'Upload a file' });
   return shell(`
@@ -244,7 +276,7 @@ function viewDesigns() {
   if (!isDesigner()) return viewNotFound();
   const mine = live().filter((f) => f.owner_id === S.me.id && f.scope === 'dept_design');
   const cards = S.depts.map((d) => `<div class="dept"><strong>${esc(d.name)}</strong><span class="small muted">${plural(mine.filter((f) => f.department_id === d.id).length, 'design')} delivered</span><button type="button" class="btn foot" data-act="upload" data-scope="dept_design" data-dept="${d.id}">${I.upload}Upload designs</button></div>`).join('');
-  const rows = mine.map((f) => `<div>${fileCell(f, openedLabel(f))}</div><div class="cut muted">${esc(deptName(f.department_id))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const rows = expand(mine, (f) => `<div>${fileCell(f, openedLabel(f))}</div><div class="cut muted">${esc(deptName(f.department_id))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   return shell(`
     <div class="head-text"><div class="eyebrow">${esc(S.me.full_name)}</div><h1>Designs</h1><div class="muted">Upload finished work into a department's Designs area. Only you can add files there; that department and HQ can download them.</div></div>
     <div class="depts">${cards}</div>
@@ -265,8 +297,8 @@ function viewOverview() {
   const cols = 'minmax(0,1.5fr) minmax(0,1fr) 60px 110px minmax(0,1.1fr) 124px';
   const rows = people.map((u) => {
     const own = files.filter((f) => f.owner_id === u.id);
-    const fromHq = sentTo(u.id).filter((f) => superUser(userById(f.owner_id)));
-    const pending = fromHq.filter((f) => !openedBy(f.id, u.id)).length;
+    const fromHq = collapse(sentTo(u.id).filter((f) => superUser(userById(f.owner_id))));
+    const pending = fromHq.filter((f) => !partsOf(f).some((c) => openedBy(c.id, u.id))).length;
     const sent = !fromHq.length ? '<span class="muted">None sent</span>' : pending ? `<span class="strong">${pending} not opened yet</span>` : '<span class="muted">All opened</span>';
     return `<div class="who"><span class="avatar sm" style="width:36px;height:36px;font-size:13px">${esc(initials(u.full_name))}</span><span class="cut" style="font-weight:500">${esc(u.full_name)}</span></div><div class="cut muted">${esc(deptName(u.department_id))}</div><div class="muted">${own.length}</div><div class="muted">${own.length ? fmtDate(own[0].created_at) : 'Never'}</div><div>${sent}</div><div class="acts"><a class="btn" href="#/user/${u.id}">Open folder</a></div>`;
   });
@@ -287,8 +319,8 @@ function viewUser(userId) {
   const own = live().filter((f) => f.owner_id === u.id);
   const inbox = sentTo(u.id);
   const cols = 'minmax(0,1fr) 96px 72px 190px';
-  const ownRows = own.map((f) => `<div>${fileCell(f, visibilityLabel(f).replace(/^You and HQ$/, 'Private: owner and HQ'))}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
-  const inboxRows = inbox.map((f) => `<div>${fileCell(f, `From ${userName(f.owner_id)} · ${openedBy(f.id, u.id) ? 'opened' : 'not opened yet'}`)}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const ownRows = expand(own, (f) => `<div>${fileCell(f, visibilityLabel(f).replace(/^You and HQ$/, 'Private: owner and HQ'))}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const inboxRows = expand(inbox, (f) => `<div>${fileCell(f, `From ${userName(f.owner_id)} · ${partsOf(f).some((c) => openedBy(c.id, u.id)) ? 'opened' : 'not opened yet'}`)}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   return shell(`
     <div class="head"><div class="head-text"><div class="eyebrow"><a href="#/overview" style="text-decoration:underline">Overview</a> · ${esc(deptName(u.department_id))}</div><h1>${esc(u.full_name)}</h1><div class="muted">${esc(u.job_title || '')}${u.is_active ? '' : ' · Deactivated'}</div></div>
       <div class="head-actions"><button type="button" class="btn primary" data-act="upload" data-scope="direct" data-user="${u.id}">${I.upload}Send a file to ${esc(u.full_name.split(' ')[0])}</button></div></div>
@@ -299,14 +331,16 @@ function viewUser(userId) {
 function viewBin() {
   const gone = S.files.filter((f) => f.deleted_at).sort((a, b) => new Date(b.deleted_at) - new Date(a.deleted_at));
   const left = (f) => { const days = Math.max(0, Math.ceil((new Date(f.deleted_at).getTime() + RETENTION_DAYS * DAY - Date.now()) / DAY)); return `<span class="${days <= 2 ? 'strong' : 'muted'}">${days <= 0 ? 'Today' : plural(days, 'day')}</span>`; };
-  const acts = (f) => `<div class="acts"><button type="button" class="btn" data-act="restore" data-id="${f.id}">Restore</button><button type="button" class="btn" data-act="purge" data-id="${f.id}">Delete forever</button></div>`;
+  const acts = (f) => (f._bundle
+    ? `<div class="acts"><button type="button" class="btn" data-act="restore-bundle" data-id="${f._bundle.id}">Restore</button><button type="button" class="btn" data-act="purge-bundle" data-id="${f._bundle.id}">Delete forever</button></div>`
+    : `<div class="acts"><button type="button" class="btn" data-act="restore" data-id="${f.id}">Restore</button><button type="button" class="btn" data-act="purge" data-id="${f.id}">Delete forever</button></div>`);
   let body;
   if (isSuper()) {
     body = table('minmax(0,2fr) minmax(0,1.2fr) minmax(0,1.4fr) 110px 216px', ['File', 'Deleted by', 'Was in', 'Removed in', ''],
-      gone.map((f) => `<div>${fileCell(f)}</div><div class="cut muted">${esc(userName(f.deleted_by))}</div><div class="cut muted">${esc(wasIn(f))}</div><div>${left(f)}</div>${acts(f)}`), 'The recycle bin is empty.');
+      expand(gone, (f) => `<div>${fileCell(f)}</div><div class="cut muted">${esc(userName(f.deleted_by))}</div><div class="cut muted">${esc(wasIn(f))}</div><div>${left(f)}</div>${acts(f)}`), 'The recycle bin is empty.');
   } else {
     body = table('minmax(0,2fr) minmax(0,1.4fr) 100px 110px 216px', ['File', 'Was in', 'Deleted', 'Removed in', ''],
-      gone.map((f) => `<div>${fileCell(f)}</div><div class="cut muted">${esc(wasIn(f).replace(` · ${userName(f.owner_id)}`, ''))}</div><div class="muted">${fmtDate(f.deleted_at)}</div><div>${left(f)}</div>${acts(f)}`), 'Your recycle bin is empty.');
+      expand(gone, (f) => `<div>${fileCell(f)}</div><div class="cut muted">${esc(wasIn(f).replace(` · ${userName(f.owner_id)}`, ''))}</div><div class="muted">${fmtDate(f.deleted_at)}</div><div>${left(f)}</div>${acts(f)}`), 'Your recycle bin is empty.');
   }
   return shell(`
     <div class="head-text"><div class="eyebrow">${isSuper() ? 'HQ · all departments' : esc(S.me.full_name)}</div><h1>Recycle bin</h1>
@@ -414,6 +448,78 @@ function uploaderHost() {
   return U.host === 'dialog' ? $dlg : document.getElementById('uploader-inline');
 }
 
+function uploadGroups() {
+  const groups = new Map();
+  for (const item of U.files) {
+    if (!item.bundleId) continue;
+    let g = groups.get(item.bundleId);
+    if (!g) { g = { id: item.bundleId, name: item.bundleName, count: 0, done: 0, failed: 0, total: 0, sent: 0 }; groups.set(item.bundleId, g); }
+    g.count++; g.total += item.file.size; g.sent += item.sent || 0;
+    if (item.done) g.done++;
+    if (item.failed) g.failed++;
+  }
+  return [...groups.values()];
+}
+
+const groupState = (g) => (g.failed ? `${plural(g.failed, 'file')} failed` : g.done === g.count ? 'Done' : g.done || g.sent ? `${g.done} of ${g.count} files` : 'Ready');
+const groupPct = (g) => (g.total ? Math.round((g.sent / g.total) * 100) : g.count ? Math.round((g.done / g.count) * 100) : 0);
+
+// Updates progress text and bars in place while uploads run.
+function paintUploads() {
+  U.files.forEach((item, i) => {
+    if (item.bundleId) return;
+    const s = document.getElementById(`up-s-${i}`), b = document.getElementById(`up-b-${i}`);
+    if (s) s.textContent = item.state;
+    if (b) b.style.width = `${item.pct}%`;
+  });
+  for (const g of uploadGroups()) {
+    const s = document.getElementById(`up-gs-${g.id}`), b = document.getElementById(`up-gb-${g.id}`);
+    if (s) s.textContent = groupState(g);
+    if (b) b.style.width = `${groupPct(g)}%`;
+  }
+}
+
+function addPickedFiles(entries) {
+  if (U.busy) return;
+  const bundles = new Map();
+  let skipped = 0;
+  for (const { file, path } of entries) {
+    if (JUNK.test(file.name)) { skipped++; continue; }
+    const parts = String(path || '').split('/').filter(Boolean);
+    const item = { file, state: 'Ready', pct: 0, sent: 0 };
+    if (parts.length > 1) {
+      if (!bundles.has(parts[0])) bundles.set(parts[0], crypto.randomUUID());
+      Object.assign(item, { bundleId: bundles.get(parts[0]), bundleName: parts[0], relDir: parts.slice(1, -1).join('/') });
+    }
+    U.files.push(item);
+  }
+  if (!entries.length || skipped === entries.length) toast('No files found. Empty folders cannot be uploaded.', true);
+  renderUploader();
+}
+
+async function walkEntry(entry, prefix, out) {
+  if (entry.isFile) {
+    const file = await new Promise((resolve, reject) => entry.file(resolve, reject));
+    out.push({ file, path: prefix + entry.name });
+  } else if (entry.isDirectory) {
+    const reader = entry.createReader();
+    for (;;) {
+      const batch = await new Promise((resolve, reject) => reader.readEntries(resolve, reject));
+      if (!batch.length) break;
+      for (const child of batch) await walkEntry(child, `${prefix}${entry.name}/`, out);
+    }
+  }
+}
+
+async function addDropped(dataTransfer) {
+  // Entries must be read from the drop event before any await.
+  const entries = [...(dataTransfer.items || [])].map((it) => (it.kind === 'file' && it.webkitGetAsEntry ? it.webkitGetAsEntry() : null)).filter(Boolean);
+  if (!entries.length) { addPickedFiles([...dataTransfer.files].map((file) => ({ file, path: file.name }))); return; }
+  const out = [];
+  try { for (const entry of entries) await walkEntry(entry, '', out); } catch (e) { toast('That folder could not be read. Try the Choose folder button.', true); return; }
+  addPickedFiles(out);
+}
+
 function renderUploader() {
   const host = uploaderHost();
   if (!host) return;
@@ -428,19 +534,23 @@ function renderUploader() {
     <input class="input" id="up-q" type="text" placeholder="Type a name to add someone" autocomplete="off"${U.busy ? ' disabled' : ''}><div class="suggest" id="up-sug"></div></div>`;
   const labels = [...new Set(S.files.filter((f) => f.scope === 'dept_design' && f.department_id === U.deptId && f.folder_label).map((f) => f.folder_label))];
   const labelField = U.scope !== 'dept_design' ? '' : `<div class="field"><label for="up-label">Folder name (optional)</label><input class="input" id="up-label" maxlength="60" list="up-labels" autocomplete="off" placeholder="For example: Ramadan campaign" value="${esc(U.label)}"${U.busy ? ' disabled' : ''}><datalist id="up-labels">${labels.map((l) => `<option value="${esc(l)}"></option>`).join('')}</datalist></div>`;
-  const list = U.files.map((f, i) => `<div class="upfile"><span class="cut">${esc(f.file.name)} <span class="muted">· ${fmtSize(f.file.size)}</span></span><span class="muted" id="up-s-${i}">${esc(f.state)}</span><div class="bar"><i id="up-b-${i}" style="width:${f.pct}%"></i></div></div>`).join('');
+  const groupRows = uploadGroups().map((g) => `<div class="upfile"><span class="cut">${I.folder} ${esc(g.name)} <span class="muted">· ${plural(g.count, 'file')} · ${fmtSize(g.total)}</span></span><span class="muted" id="up-gs-${g.id}">${esc(groupState(g))}</span><div class="bar"><i id="up-gb-${g.id}" style="width:${groupPct(g)}%"></i></div></div>`).join('');
+  const fileRows = U.files.map((f, i) => (f.bundleId ? '' : `<div class="upfile"><span class="cut">${esc(f.file.name)} <span class="muted">· ${fmtSize(f.file.size)}</span></span><span class="muted" id="up-s-${i}">${esc(f.state)}</span><div class="bar"><i id="up-b-${i}" style="width:${f.pct}%"></i></div></div>`)).join('');
   const lockNote = !U.lock ? '' : `<div class="notice">${I.lock}<span>${esc(U.scope === 'dept_hq' ? `Everyone in ${deptName(U.deptId)} and HQ will see these files under From HQ.` : U.scope === 'dept_design' ? `Everyone in ${deptName(U.deptId)} and HQ can download these files from Designs. Only designers can upload there.` : U.scope === 'dept_member' ? `Everyone in ${myDept} and HQ will see these files in your folder.` : 'Only the people you choose, you and HQ will see these files.')}</span></div>`;
   host.innerHTML = `${U.host === 'dialog' ? '<div class="uploader">' : ''}<h2>${esc(U.title)}</h2>
-    <label class="drop" id="up-drop"><input type="file" id="up-input" multiple hidden${U.busy ? ' disabled' : ''}>${svg('<path d="M12 16V5"></path><path d="M7 9l5-5 5 5"></path><path d="M5 20h14"></path>', 28)}<span style="font-weight:500">Drop files here</span><span class="btn">Choose files</span><span class="small muted">No size limit. Large files upload in parts and retry if the connection drops.</span></label>
-    ${list}${lockNote}${labelField}${scopes}${picker}
-    <div class="up-actions"><button type="button" class="btn primary" id="up-go"${U.busy || !U.files.length ? ' disabled' : ''}>${U.busy ? 'Uploading…' : 'Upload'}</button>${U.host === 'dialog' ? `<button type="button" class="btn" id="up-close"${U.busy ? ' disabled' : ''}>Close</button>` : ''}</div>${U.host === 'dialog' ? '</div>' : ''}`;
+    <label class="drop" id="up-drop"><input type="file" id="up-input" multiple hidden${U.busy ? ' disabled' : ''}>${svg('<path d="M12 16V5"></path><path d="M7 9l5-5 5 5"></path><path d="M5 20h14"></path>', 28)}<span style="font-weight:500">Drop files or folders here</span><span class="pick-row"><span class="btn">Choose files</span><button type="button" class="btn" id="up-dir-btn"${U.busy ? ' disabled' : ''}>Choose folder</button></span><span class="small muted">No size limit. Large files upload in parts and retry if the connection drops.</span></label>
+    <input type="file" id="up-dir" webkitdirectory multiple hidden>
+    ${groupRows}${fileRows}${lockNote}${labelField}${scopes}${picker}
+    <div class="up-actions"><button type="button" class="btn primary" id="up-go"${U.busy || !U.files.length ? ' disabled' : ''}>${U.busy ? 'Uploading…' : 'Upload'}</button>${U.files.length && !U.busy ? '<button type="button" class="btn" id="up-clear">Clear</button>' : ''}${U.host === 'dialog' ? `<button type="button" class="btn" id="up-close"${U.busy ? ' disabled' : ''}>Close</button>` : ''}</div>${U.host === 'dialog' ? '</div>' : ''}`;
 
-  const addFiles = (fileList) => { if (U.busy) return; for (const file of fileList) U.files.push({ file, state: 'Ready', pct: 0 }); renderUploader(); };
-  host.querySelector('#up-input').addEventListener('change', (e) => addFiles(e.target.files));
+  host.querySelector('#up-input').addEventListener('change', (e) => addPickedFiles([...e.target.files].map((file) => ({ file, path: file.name }))));
+  const dirInput = host.querySelector('#up-dir');
+  dirInput.addEventListener('change', (e) => addPickedFiles([...e.target.files].map((file) => ({ file, path: file.webkitRelativePath || file.name }))));
+  host.querySelector('#up-dir-btn').addEventListener('click', (e) => { e.preventDefault(); dirInput.click(); });
   const drop = host.querySelector('#up-drop');
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
-  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); addFiles(e.dataTransfer.files); });
+  drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (!U.busy) addDropped(e.dataTransfer); });
   host.querySelectorAll('input[name="up-scope"]').forEach((r) => r.addEventListener('change', () => { U.scope = r.value; renderUploader(); }));
   host.querySelectorAll('[data-remove]').forEach((b) => b.addEventListener('click', () => { U.recipients.delete(b.dataset.remove); renderUploader(); }));
   const q = host.querySelector('#up-q');
@@ -455,6 +565,7 @@ function renderUploader() {
   }
   host.querySelector('#up-label')?.addEventListener('input', (e) => { U.label = e.target.value; });
   host.querySelector('#up-go').addEventListener('click', runUploads);
+  host.querySelector('#up-clear')?.addEventListener('click', () => { U.files = []; renderUploader(); });
   host.querySelector('#up-close')?.addEventListener('click', closeDialog);
 }
 
@@ -490,12 +601,13 @@ async function putWithRetry(url, body, headers) {
   throw lastError ?? new Error('The upload failed.');
 }
 
-async function uploadOne(item, index, options) {
+async function uploadOne(item, options) {
   const file = item.file;
-  const setState = (state, pct) => { item.state = state; item.pct = pct; const s = document.getElementById(`up-s-${index}`), b = document.getElementById(`up-b-${index}`); if (s) s.textContent = state; if (b) b.style.width = `${pct}%`; };
+  const setState = (state, pct) => { item.state = state; item.pct = pct; item.sent = Math.round((pct / 100) * file.size); paintUploads(); };
   setState('Starting…', 0);
   const contentType = file.type || 'application/octet-stream';
-  const start = await api('upload-start', { name: file.name, size: file.size, contentType, ...options });
+  const extra = item.bundleId ? { bundleId: item.bundleId, bundleName: item.bundleName, relDir: item.relDir } : {};
+  const start = await api('upload-start', { name: file.name, size: file.size, contentType, ...options, ...extra });
   try {
     const chunk = Math.max(4 * 1024 * 1024, Math.ceil(file.size / 40000));
     const ids = [];
@@ -509,8 +621,9 @@ async function uploadOne(item, index, options) {
     const xml = `<?xml version="1.0" encoding="utf-8"?><BlockList>${ids.map((id) => `<Latest>${id}</Latest>`).join('')}</BlockList>`;
     await putWithRetry(`${start.uploadUrl}&comp=blocklist`, xml, { 'Content-Type': 'application/xml', 'x-ms-blob-content-type': contentType });
     await api('upload-complete', { fileId: start.fileId });
-    setState('Done', 100);
     item.done = true;
+    item.failed = false;
+    setState('Done', 100);
   } catch (e) {
     api('upload-cancel', { fileId: start.fileId }).catch(() => {});
     throw e;
@@ -526,23 +639,63 @@ async function runUploads() {
   if (U.scope === 'direct') options.recipientIds = [...U.recipients];
   U.busy = true;
   renderUploader();
-  let failed = 0;
-  for (let i = 0; i < U.files.length; i++) {
-    const item = U.files[i];
-    if (item.done) continue;
-    try { await uploadOne(item, i, options); } catch (e) {
-      failed++;
-      item.state = `Failed: ${e.message}`;
-      const s = document.getElementById(`up-s-${i}`);
-      if (s) s.textContent = item.state;
+  const queue = U.files.filter((item) => !item.done);
+  let failed = 0, next = 0;
+  const worker = async () => {
+    while (next < queue.length) {
+      const item = queue[next++];
+      try { await uploadOne(item, options); } catch (e) {
+        failed++;
+        item.failed = true;
+        item.state = `Failed: ${e.message}`;
+        paintUploads();
+      }
     }
-  }
+  };
+  await Promise.all(Array.from({ length: Math.min(UPLOAD_WORKERS, queue.length) }, worker));
   U.busy = false;
-  const total = U.files.length;
+  const total = queue.length;
   U.files = U.files.filter((f) => !f.done);
-  toast(failed ? `${plural(failed, 'file')} failed to upload. Try again.` : `${plural(total, 'file')} uploaded.`, failed > 0);
+  toast(failed ? `${plural(failed, 'file')} failed to upload. Press Upload to try those again.` : `${plural(total, 'file')} uploaded.`, failed > 0);
   await loadData().catch(() => {});
   if (U.host === 'dialog' && !failed) closeDialog(); else { render(); if (U.host === 'dialog') renderUploader(); }
+}
+
+// Zips a folder in the browser. Streams straight to disk where the browser allows it.
+async function downloadBundle(bundleId, label) {
+  const name = (label || 'folder').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'folder';
+  const known = live().filter((f) => f.bundle_id === bundleId);
+  const total = known.reduce((sum, f) => sum + Number(f.size_bytes || 0), 0);
+  let handle = null;
+  if (window.showSaveFilePicker) {
+    try { handle = await window.showSaveFilePicker({ suggestedName: `${name}.zip`, types: [{ description: 'Zip archive', accept: { 'application/zip': ['.zip'] } }] }); } catch (e) { if (e.name === 'AbortError') return; handle = null; }
+  }
+  if (!handle && total > ZIP_MEMORY_LIMIT) {
+    toast(`This folder is ${fmtSize(total)}, too large to zip in this browser. Use Chrome or Edge on a computer, or press Show files and download them one by one.`, true);
+    return;
+  }
+  toast('Preparing the folder…');
+  const { files } = await api('bundle-links', { bundleId });
+  const { downloadZip } = await import(ZIP_LIB);
+  let n = 0;
+  async function* entries() {
+    for (const f of files) {
+      const res = await fetch(f.url);
+      if (!res.ok) throw new Error(`Could not fetch ${f.name} (${res.status}).`);
+      toast(`Zipping ${++n} of ${files.length}…`);
+      yield { name: `${name}/${f.relDir ? `${f.relDir}/` : ''}${f.name}`, lastModified: new Date(f.createdAt), input: res };
+    }
+  }
+  const zip = downloadZip(entries());
+  if (handle) {
+    await zip.body.pipeTo(await handle.createWritable());
+  } else {
+    const url = URL.createObjectURL(await zip.blob());
+    const a = document.createElement('a'); a.href = url; a.download = `${name}.zip`; document.body.appendChild(a); a.click(); a.remove();
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+  toast(`${name}.zip is ready.`);
+  loadData().then(() => { if (!$dlg.open) render(); }).catch(() => {});
 }
 
 // ------------------------------------------------------------------ actions
@@ -563,6 +716,11 @@ async function act(el) {
       case 'delete': if (confirm('Move this file to the recycle bin? It can be restored for 7 days.')) { await api('delete', { fileId: id }); toast('Moved to the recycle bin.'); await refresh(); } break;
       case 'restore': await api('restore', { fileId: id }); toast('File restored.'); await refresh(); break;
       case 'purge': if (confirm('Delete this file forever? This cannot be undone.')) { await api('purge', { fileId: id }); toast('File deleted forever.'); await refresh(); } break;
+      case 'toggle-bundle': if (S.open.has(id)) S.open.delete(id); else S.open.add(id); render(); break;
+      case 'download-bundle': el.disabled = true; try { await downloadBundle(id, el.dataset.name); } finally { el.disabled = false; } break;
+      case 'delete-bundle': if (confirm('Move this folder and all its files to the recycle bin? It can be restored for 7 days.')) { await api('bundle-delete', { bundleId: id }); toast('Folder moved to the recycle bin.'); await refresh(); } break;
+      case 'restore-bundle': await api('bundle-restore', { bundleId: id }); toast('Folder restored.'); await refresh(); break;
+      case 'purge-bundle': if (confirm('Delete this folder and its files forever? This cannot be undone.')) { el.disabled = true; let r; do { r = await api('bundle-purge', { bundleId: id }); } while (r.remaining > 0); toast('Folder deleted forever.'); await refresh(); } break;
       case 'folder': S.folder = id || null; render(); break;
       case 'hq-filter': S.hqFilter = id; render(); break;
       case 'upload': {

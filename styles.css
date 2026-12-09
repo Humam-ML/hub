@@ -178,3 +178,7 @@ dialog::backdrop { background: rgba(24, 33, 43, .45); }
   .auth-copy h1 { font-size: 30px; }
 }
 .row[hidden] { display: none; }
+.ext.dir { display: flex; align-items: center; justify-content: center; color: var(--blue); background: var(--blue-soft); }
+.fname.child { padding-left: 28px; }
+.pick-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
+.upfile svg { vertical-align: -3px; }
