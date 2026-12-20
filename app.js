@@ -15,13 +15,18 @@ const UPLOAD_WORKERS = 3;
 const JUNK = /^(\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 const DAY = 86400000;
 const REGIONS = ['BGD', 'KRG'];
+const LINK_DAYS = 7;       // an outside link works this long
+const LINK_DOWNLOADS = 50; // and for this many downloads
+const LINK_COLUMNS = 'id,file_id,file_name,created_by,note,created_at,expires_at,revoked_at,revoked_by,download_count,max_downloads,last_download_at';
 
 const S = {
   user: null, me: null, depts: [], users: [], files: [], recips: [], events: [],
-  companies: [], sections: [], userCos: [],
+  companies: [], sections: [], userCos: [], links: [], linkFilter: 'active',
   folder: null, sec: 'all', hqFilter: 'all', temp: null, open: new Set(), dl: new Map(),
 };
 // Upload panel state (one panel at a time: inline on My space, or in the dialog).
+// The page an outside person sees when they open a download link (no sign-in).
+const P = { on: location.hash.startsWith('#/s/'), token: '', info: null, error: '', busy: false };
 const U = { host: null, title: '', lock: false, scope: 'private', deptId: null, region: null, companyId: null, sectionId: null, label: '', recipients: new Set(), files: [], busy: false };
 
 // ------------------------------------------------------------------ helpers
@@ -125,6 +130,24 @@ function fmtDate(value, withTime = false) {
   return d.toLocaleDateString('en-GB', opts);
 }
 
+// A moment as "27 Dec 18:40", for dates that matter to the hour.
+function fmtWhen(value) {
+  const d = new Date(value);
+  return `${d.toLocaleDateString('en-GB', { day: 'numeric', month: 'short' })} ${d.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' })}`;
+}
+
+// Whether an outside link still works, as [style, label].
+function linkState(l) {
+  if (l.revoked_at) return ['off', 'Cancelled'];
+  if (new Date(l.expires_at).getTime() <= Date.now()) return ['off', 'Expired'];
+  const f = l.file_id ? S.files.find((x) => x.id === l.file_id) : null;
+  if (!f) return ['off', 'File removed'];
+  if (f.deleted_at) return ['temp', 'File in recycle bin'];
+  if (l.download_count >= l.max_downloads) return ['off', 'Download limit reached'];
+  return ['', 'Active'];
+}
+const linkWorks = (l) => linkState(l)[1] === 'Active';
+
 let toastTimer;
 function toast(message, isError = false) {
   $toast.textContent = message;
@@ -136,8 +159,8 @@ function toast(message, isError = false) {
   toastTimer = setTimeout(() => { $toast.className = ''; if ($toast.showPopover) popover(false); }, isError ? 7000 : 3500);
 }
 
-async function api(action, payload = {}) {
-  const { data, error } = await sb.functions.invoke('hub-api', { body: { action, ...payload } });
+async function api(action, payload = {}, fn = 'hub-api') {
+  const { data, error } = await sb.functions.invoke(fn, { body: { action, ...payload } });
   if (error) {
     let message = error.message, code = 'error';
     try { const j = await error.context.json(); message = j.error || message; code = j.code || code; } catch { /* keep default */ }
@@ -146,10 +169,10 @@ async function api(action, payload = {}) {
   return data;
 }
 
-async function fetchAll(table, orderings, maxPages = 20) {
+async function fetchAll(table, orderings, maxPages = 20, columns = '*') {
   const out = [];
   for (let page = 0; page < maxPages; page++) {
-    let q = sb.from(table).select('*');
+    let q = sb.from(table).select(columns);
     for (const [col, asc] of orderings) q = q.order(col, { ascending: asc });
     const { data, error } = await q.range(page * 1000, page * 1000 + 999);
     if (error) throw error;
@@ -160,7 +183,7 @@ async function fetchAll(table, orderings, maxPages = 20) {
 }
 
 async function loadData() {
-  const [depts, users, files, recips, events, companies, sections, userCos] = await Promise.all([
+  const [depts, users, files, recips, events, companies, sections, userCos, links] = await Promise.all([
     fetchAll('hub_departments', [['name', true]]),
     fetchAll('hub_users', [['full_name', true], ['id', true]]),
     fetchAll('hub_files', [['created_at', false], ['id', true]]),
@@ -169,10 +192,11 @@ async function loadData() {
     fetchAll('hub_companies', [['name', true]]),
     fetchAll('hub_sections', [['sort', true], ['name', true]]),
     fetchAll('hub_user_companies', [['user_id', true], ['company_id', true]]),
+    fetchAll('hub_links', [['created_at', false], ['id', true]], 5, LINK_COLUMNS),
   ]);
   const dl = new Map();
   for (const e of events) if (e.action === 'download' && e.file_id) { if (!dl.has(e.file_id)) dl.set(e.file_id, []); dl.get(e.file_id).push(e); }
-  Object.assign(S, { depts, users, files: files.filter((f) => f.status === 'active'), recips, events, dl, companies, sections, userCos });
+  Object.assign(S, { depts, users, files: files.filter((f) => f.status === 'active'), recips, events, dl, companies, sections, userCos, links });
   if (S.me) S.me = users.find((u) => u.id === S.me.id) ?? S.me; // picks up a region or company change made by the admin
 }
 
@@ -245,6 +269,7 @@ const I = {
   download: svg('<path d="M12 4v11"></path><path d="M7 11l5 5 5-5"></path><path d="M5 20h14"></path>', 16),
   trash: svg('<path d="M4 7h16"></path><path d="M9 7V4h6v3"></path><path d="M6 7l1 13h10l1-13"></path>', 16),
   x: svg('<path d="M6 6l12 12"></path><path d="M18 6L6 18"></path>', 14),
+  link: svg('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"></path><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"></path>', 16),
 };
 
 // ------------------------------------------------------------------ shared pieces
@@ -259,11 +284,25 @@ function fileCell(f, meta = '', showNew = false) {
   return `<div class="fname${f._child ? ' child' : ''}"><span class="ext">${esc(extOf(f.name))}</span><span class="fn"><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span>${meta ? `<span class="meta">${esc(meta)}</span>` : ''}</span>${f._child ? '' : chip}</div>`;
 }
 
-function fileActions(f) {
+function fileActions(f, extra = '') {
   if (f._bundle) {
     return `<div class="acts"><button type="button" class="btn" data-act="download-bundle" data-id="${f._bundle.id}" data-name="${esc(f.name)}">${I.download}Download all</button>${canManage(f) ? `<button type="button" class="btn icon" data-act="delete-bundle" data-id="${f._bundle.id}" aria-label="Delete folder ${esc(f.name)}">${I.trash}</button>` : ''}</div>`;
   }
-  return `<div class="acts"><button type="button" class="btn" data-act="download" data-id="${f.id}">${I.download}Download</button>${canManage(f) ? `<button type="button" class="btn icon" data-act="delete" data-id="${f.id}" aria-label="Delete ${esc(f.name)}">${I.trash}</button>` : ''}</div>`;
+  return `<div class="acts"><button type="button" class="btn" data-act="download" data-id="${f.id}">${I.download}Download</button>${extra}${canManage(f) ? `<button type="button" class="btn icon" data-act="delete" data-id="${f.id}" aria-label="Delete ${esc(f.name)}">${I.trash}</button>` : ''}</div>`;
+}
+
+// "Link" makes a download link for someone outside the hub. Only for single files the person uploaded themselves.
+const linkButton = (f) => (!f._bundle && f.owner_id === S.me.id ? `<button type="button" class="btn" data-act="link-new" data-id="${f.id}" title="Make a download link for someone outside the hub">${I.link}Link</button>` : '');
+
+// Rows of the outside-links tables. withMaker adds who made the link (the HQ view).
+function linkRows(links, withMaker) {
+  return links.map((l) => {
+    const [style, label] = linkState(l);
+    const who = withMaker ? `<div class="who"><span class="avatar sm">${esc(initials(userName(l.created_by)))}</span><span class="cut">${esc(userName(l.created_by))}</span></div>` : '';
+    const used = `<div class="fn"><span class="muted">${l.download_count} of ${l.max_downloads}</span>${l.last_download_at ? `<span class="meta">last ${esc(fmtDate(l.last_download_at, true).toLowerCase())}</span>` : ''}</div>`;
+    const end = label === 'Active' ? `<button type="button" class="btn" data-act="link-cancel" data-id="${l.id}">Cancel link</button>` : `<span class="status ${style}">${label}</span>`;
+    return `<div class="fname"><span class="ext">${esc(extOf(l.file_name))}</span><span class="fn"><span class="nm" title="${esc(l.file_name)}">${esc(l.file_name)}</span>${l.note ? `<span class="meta">For: ${esc(l.note)}</span>` : ''}</span></div>${who}<div class="muted">${fmtDate(l.created_at)}</div><div class="${label === 'Active' ? 'strong' : 'muted'}">${esc(fmtWhen(l.expires_at))}</div>${used}<div class="acts">${end}</div>`;
+  });
 }
 
 function table(cols, headers, rows, emptyText, minWidth = 0) {
@@ -297,7 +336,7 @@ function shell(content) {
   const badge = newCount ? `<span class="chip new count">${newCount} new</span>` : '';
   let nav;
   if (isSuper()) {
-    nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>
+    nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${link('#/links', 'Outside links', I.link)}${link('#/bin', 'Recycle bin', I.bin)}</div>
       <div class="nav"><div class="nav-title">Departments</div>${S.depts.map((d) => tree(d.id, d.name)).join('')}</div>
       ${isAdmin() ? `<div class="nav"><div class="nav-title">Admin</div>${link('#/admin', 'Users', I.users)}</div>` : ''}`;
   } else {
@@ -391,14 +430,16 @@ function viewMy() {
   const inbox = sentTo(me.id);
   const mine = live().filter((f) => f.owner_id === me.id);
   const inboxRows = expand(inbox, (f) => { const o = userById(f.owner_id); return `<div>${fileCell(f, `From ${userName(f.owner_id)} · ${superUser(o) ? 'HQ' : deptName(o?.department_id)}`, isNewForMe(f))}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`; });
-  const mineRows = expand(mine, (f) => `<div>${fileCell(f, `${visibilityLabel(f)} · ${openedLabel(f)}`)}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const mineRows = expand(mine, (f) => `<div>${fileCell(f, `${visibilityLabel(f)} · ${openedLabel(f)}`)}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f, linkButton(f))}`);
+  const myLinks = S.links.filter((l) => l.created_by === me.id);
   const cols = 'minmax(0,1fr) 96px 72px 190px';
   if (U.host !== 'dialog' && U.host !== 'inline') resetUploader({ host: 'inline', title: 'Upload a file' });
   return shell(`
     <div class="head-text"><div class="eyebrow">${esc(me.full_name)}</div><h1>My space</h1><div class="lockline">${I.lock}Private. Only you and HQ can see this page.</div></div>
     <div class="cols"><div class="col-main">
       <section class="card"><div class="card-head"><h2>Sent to you</h2><div class="small muted">From HQ and colleagues · download only</div></div>${table(cols, ['File', 'Date', 'Size', ''], inboxRows, 'Nobody has sent you a file yet.')}</section>
-      <section class="card"><div class="card-head"><h2>My uploads</h2><div class="small muted">Shows who can see each file and whether it was opened</div></div>${table(cols, ['File', 'Date', 'Size', ''], mineRows, 'You have not uploaded anything yet.')}</section>
+      <section class="card"><div class="card-head"><h2>My uploads</h2><div class="small muted">Shows who can see each file and whether it was opened</div></div>${table('minmax(0,1fr) 96px 72px 270px', ['File', 'Date', 'Size', ''], mineRows, 'You have not uploaded anything yet.', 700)}</section>
+      <section class="card"><div class="card-head"><h2>Outside links</h2><div class="small muted">Download links you made for people outside the hub · each works for ${LINK_DAYS} days · HQ can see them</div></div>${table('minmax(0,1fr) 84px 110px 96px 150px', ['File', 'Made', 'Works until', 'Downloads', ''], linkRows(myLinks, false), 'No links yet. Press Link next to one of your uploads to make one.', 700)}</section>
     </div><section class="card pad col-side"><div class="uploader" id="uploader-inline"></div></section></div>`);
 }
 
@@ -441,6 +482,18 @@ function viewOverview() {
     <section class="card"><div class="card-head" style="align-items:center"><h2>People</h2><div class="head-actions" style="gap:8px">${filters.map(([id, label]) => `<button type="button" class="pill${S.hqFilter === id ? ' on' : ''}" data-act="hq-filter" data-id="${id}" aria-pressed="${S.hqFilter === id}">${esc(label)}</button>`).join('')}</div></div>
       ${table(cols, ['Name', 'Department', 'Sees', 'Files', 'Last upload', 'Files sent by HQ', ''], rows, 'No users here yet.', 900)}</section>
     <section class="card"><div class="card-head"><h2>Download receipts</h2><div class="small muted">Who downloaded what, newest first</div></div>${receipts || '<div class="empty">No downloads yet.</div>'}</section>`);
+}
+
+function viewLinks() {
+  if (!isSuper()) return viewNotFound();
+  const working = S.links.filter(linkWorks);
+  const shown = S.linkFilter === 'all' ? S.links : working;
+  const pill = (id, label) => `<button type="button" class="pill${S.linkFilter === id ? ' on' : ''}" data-act="link-filter" data-id="${id}" aria-pressed="${S.linkFilter === id}">${label}</button>`;
+  return shell(`
+    <div class="head-text"><div class="eyebrow">HQ</div><h1>Outside links</h1>
+      <div class="muted">Every download link made for someone outside the hub, and who made it. A link opens one file, works for ${LINK_DAYS} days and up to ${LINK_DOWNLOADS} downloads. People can only link files they uploaded themselves. You can cancel any link.</div></div>
+    <section class="card"><div class="card-head" style="align-items:center"><h2>${S.linkFilter === 'all' ? 'All links' : 'Links that work now'}</h2><div class="head-actions" style="gap:8px">${pill('active', `Active<span class="n">${working.length}</span>`)}${pill('all', `All<span class="n">${S.links.length}</span>`)}</div></div>
+      ${table('minmax(0,1.5fr) minmax(0,1fr) 84px 110px 96px 150px', ['File', 'Made by', 'Made', 'Works until', 'Downloads', ''], linkRows(shown, true), S.linkFilter === 'all' ? 'Nobody has made an outside link yet.' : 'No outside link is working right now.', 860)}</section>`);
 }
 
 function viewUser(userId) {
@@ -552,6 +605,56 @@ function closeUserForm() {
   $dlg2.innerHTML = '';
 }
 
+// Ask before making a link for someone outside the hub, so the person knows what they are handing out.
+function openLinkForm(fileId) {
+  const f = S.files.find((x) => x.id === fileId);
+  if (!f) return;
+  $dlg2.innerHTML = `<form class="uploader" id="link-form" data-file="${f.id}">
+    <h2>Link for someone outside the hub</h2>
+    <div class="fname"><span class="ext">${esc(extOf(f.name))}</span><span class="fn"><span class="nm" title="${esc(f.name)}">${esc(f.name)}</span><span class="meta">${fmtSize(f.size_bytes)}</span></span></div>
+    <div class="notice">${I.lock}<span>Anyone who has the link can download this one file without signing in, for ${LINK_DAYS} days (until ${esc(fmtWhen(Date.now() + LINK_DAYS * DAY))}) and up to ${LINK_DOWNLOADS} times. HQ can see every link and who made it. You can cancel it at any time.</span></div>
+    <div class="field"><label for="lf-note">Who is it for? (optional, HQ sees this)</label><input class="input" id="lf-note" maxlength="120" autocomplete="off" placeholder="For example: the printing house"></div>
+    <div class="up-actions"><button type="submit" class="btn primary">Create link</button><button type="button" class="btn" data-act="user-form-close">Cancel</button></div>
+  </form>`;
+  if (!$dlg2.open) $dlg2.showModal();
+}
+
+// The link is shown once: the hub keeps only a fingerprint of it, so it cannot be read back later.
+function showNewLink(token, expiresAt) {
+  const url = `${location.origin}${location.pathname}#/s/${token}`;
+  $dlg2.innerHTML = `<div class="uploader"><h2>Link ready</h2>
+    <div class="temp-box" role="alert"><code id="link-url" class="url">${esc(url)}</code><button type="button" class="btn" data-act="copy-link">Copy</button></div>
+    <div class="small muted">Copy it now and send it yourself. For safety the hub does not keep the link, so it cannot be shown again; if you lose it, make a new one. It works until ${esc(fmtWhen(expiresAt))}.</div>
+    <div class="up-actions"><button type="button" class="btn primary" data-act="user-form-close">Done</button></div></div>`;
+}
+
+function viewPublic() {
+  let body;
+  if (P.error) {
+    body = `<div><h2>This link cannot be used</h2></div><div class="notice err" role="alert">${esc(P.error)}</div><div class="muted">Ask the person who sent it to you for a new link.</div>`;
+  } else if (!P.info) {
+    body = '<div><h2>Checking the link…</h2></div>';
+  } else {
+    body = `<div><h2>A file for you</h2><div class="muted" style="margin-top:6px">${P.info.sharedBy ? `Shared by ${esc(P.info.sharedBy)}` : 'Shared from the Qimma Hub'}</div></div>
+      <div class="fname pub"><span class="ext">${esc(extOf(P.info.name))}</span><span class="fn"><span class="nm" title="${esc(P.info.name)}">${esc(P.info.name)}</span><span class="meta">${fmtSize(P.info.size)}</span></span></div>
+      <button type="button" class="btn primary" data-act="public-download"${P.busy ? ' disabled' : ''}>${I.download}${P.busy ? 'Starting…' : 'Download'}</button>
+      <div class="notice">${I.lock}<span>This link works until ${esc(fmtWhen(P.info.expiresAt))}. If you were not expecting this file, do not open it and tell the person who sent it.</span></div>`;
+  }
+  $app.innerHTML = `<div class="auth">${authBrand('A file shared through the <span class="hl">Qimma Hub</span>', 'Someone at Qimma Scientific Bureau sent you this download link.', '')}
+    <div class="auth-side"><div class="auth-form">${body}</div></div></div>`;
+}
+
+async function openPublic() {
+  Object.assign(P, { on: true, token: location.hash.slice(4), info: null, error: '', busy: false });
+  viewPublic();
+  if (!/^[A-Za-z0-9_-]{43}$/.test(P.token)) {
+    P.error = 'This link is not complete. It may have been cut off when it was copied.';
+  } else {
+    try { P.info = await api('open', { token: P.token }, 'hub-link'); } catch (e) { P.error = e.code && e.code !== 'error' ? e.message : 'The link could not be checked. Check your connection and open it again.'; }
+  }
+  viewPublic();
+}
+
 function viewNotFound() {
   return shell('<div class="head-text"><h1>Page not found</h1><div class="muted">That page does not exist or you do not have access to it.</div><p><a href="#/" style="text-decoration:underline">Go to the start page</a></p></div>');
 }
@@ -598,6 +701,7 @@ function render() {
   else if (parts[0] === 'overview') html = viewOverview();
   else if (parts[0] === 'designs') html = viewDesigns();
   else if (parts[0] === 'user') html = viewUser(parts[1]);
+  else if (parts[0] === 'links') html = viewLinks();
   else if (parts[0] === 'bin') html = viewBin();
   else if (parts[0] === 'admin') html = viewAdmin();
   else html = viewNotFound();
@@ -918,6 +1022,19 @@ async function act(el) {
       case 'folder': S.folder = id || null; render(); break;
       case 'section': S.sec = id || 'all'; render(); break;
       case 'user-form': openUserForm(id); break;
+      case 'link-new': openLinkForm(id); break;
+      case 'link-filter': S.linkFilter = id; render(); break;
+      case 'link-cancel': if (confirm('Cancel this link? It stops working at once and cannot be switched back on.')) { await api('revoke', { linkId: id }, 'hub-link'); toast('Link cancelled.'); await refresh(); } break;
+      case 'copy-link': await navigator.clipboard.writeText(document.getElementById('link-url')?.textContent ?? ''); toast('Link copied.'); break;
+      case 'public-download': {
+        P.busy = true; viewPublic();
+        try {
+          const { url } = await api('fetch', { token: P.token }, 'hub-link');
+          const a = document.createElement('a'); a.href = url; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove();
+        } catch (e) { P.error = e.code && e.code !== 'error' ? e.message : 'The download could not be started. Check your connection and try again.'; }
+        P.busy = false; viewPublic();
+        break;
+      }
       case 'user-form-close': closeUserForm(); break;
       case 'add-company': {
         const lineName = prompt('Name of the new company line:');
@@ -974,6 +1091,11 @@ document.addEventListener('submit', async (e) => {
       const { error } = await sb.auth.signInWithPassword({ email: S.me.email, password: pw });
       if (error) { await sb.auth.signOut(); viewSignIn('Password saved. Sign in with your new password.'); return; }
       await enter((await sb.auth.getUser()).data.user);
+    } else if (form.id === 'link-form') {
+      const r = await api('create', { fileId: form.dataset.file, note: form.querySelector('#lf-note').value.trim() }, 'hub-link');
+      showNewLink(r.token, r.expiresAt);
+      await loadData().catch(() => {});
+      render();
     } else if (form.id === 'user-form') {
       const userId = form.dataset.user, scoped = userFormScoped(form), all = scoped && form.querySelector('#uf-all').checked;
       const fullName = form.querySelector('#uf-name').value.trim();
@@ -1006,7 +1128,10 @@ document.addEventListener('input', (e) => {
 $dlg.addEventListener('cancel', (e) => { e.preventDefault(); closeDialog(); });
 $dlg2.addEventListener('close', () => { $dlg2.innerHTML = ''; });
 $dlg2.addEventListener('change', (e) => { if (['uf-dept', 'uf-role', 'uf-all'].includes(e.target.id)) paintUserForm(); });
-window.addEventListener('hashchange', () => { if (S.me && !S.me.must_change_password) { S.temp = location.hash === '#/admin' ? S.temp : null; render(); window.scrollTo(0, 0); } });
+window.addEventListener('hashchange', () => {
+  if (P.on || location.hash.startsWith('#/s/')) { location.reload(); return; } // moving between the hub and a download link starts clean
+  if (S.me && !S.me.must_change_password) { S.temp = location.hash === '#/admin' ? S.temp : null; render(); window.scrollTo(0, 0); }
+});
 window.addEventListener('beforeunload', (e) => { if (U.busy) { e.preventDefault(); e.returnValue = ''; } });
 
 // ------------------------------------------------------------------ session
@@ -1033,10 +1158,13 @@ async function enter(user) {
 }
 
 sb.auth.onAuthStateChange((event, session) => {
-  if (event === 'SIGNED_OUT') { Object.assign(S, { user: null, me: null, files: [], users: [], events: [], recips: [], temp: null }); if ($dlg.open) $dlg.close(); closeUserForm(); viewSignIn(); return; }
+  if (P.on) return; // a download link is open: no sign-in screens, whoever is or is not signed in
+  if (event === 'SIGNED_OUT') { Object.assign(S, { user: null, me: null, files: [], users: [], events: [], recips: [], links: [], temp: null }); if ($dlg.open) $dlg.close(); closeUserForm(); viewSignIn(); return; }
   if (event === 'INITIAL_SESSION' && !session) { viewSignIn(); return; }
   if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session?.user && (!S.me || S.me.id !== session.user.id)) {
     // Defer: Supabase asks callers not to await its own client inside this callback.
     setTimeout(() => { entering = (entering ?? Promise.resolve()).then(() => (S.me && S.me.id === session.user.id ? null : enter(session.user))).catch((e) => viewSignIn(e.message)); }, 0);
   }
 });
+
+if (P.on) openPublic();
