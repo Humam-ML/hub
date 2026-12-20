@@ -18,11 +18,15 @@ const REGIONS = ['BGD', 'KRG'];
 const LINK_DAYS = 7;       // an outside link works this long
 const LINK_DOWNLOADS = 50; // and for this many downloads
 const LINK_COLUMNS = 'id,file_id,file_name,created_by,note,created_at,expires_at,revoked_at,revoked_by,download_count,max_downloads,last_download_at';
+const DATA_FRESH_MS = 5 * 60000; // a data folder listing is read again after this long
+const DATA_STALE_HOURS = 36;     // a data folder not refreshed for this long gets a warning
+const DATA_MARK = 'Data · ';     // how a data download is named in the download log
 
 const S = {
   user: null, me: null, depts: [], users: [], files: [], recips: [], events: [],
   companies: [], sections: [], userCos: [], links: [], linkFilter: 'active',
   folder: null, sec: 'all', hqFilter: 'all', temp: null, open: new Set(), dl: new Map(),
+  data: null, dataOf: null, // read-only data folders: my own, and the one the admin has open
 };
 // Upload panel state (one panel at a time: inline on My space, or in the dialog).
 // The page an outside person sees when they open a download link (no sign-in).
@@ -130,6 +134,9 @@ function fmtDate(value, withTime = false) {
   return d.toLocaleDateString('en-GB', opts);
 }
 
+// A date in the middle of a sentence: "today 11:53" and "yesterday", but "17 Dec" keeps its capital.
+const fmtDateIn = (value, withTime = false) => fmtDate(value, withTime).replace(/^(Today|Yesterday|Never)/, (m) => m.toLowerCase());
+
 // A moment as "27 Dec 18:40", for dates that matter to the hour.
 function fmtWhen(value) {
   const d = new Date(value);
@@ -200,6 +207,28 @@ async function loadData() {
   if (S.me) S.me = users.find((u) => u.id === S.me.id) ?? S.me; // picks up a region or company change made by the admin
 }
 
+// Read-only data folders. The hub-data function lists them straight from storage: a person's own folder,
+// or, for the admin, anyone's. The listing is kept for a few minutes and read again when a data page opens.
+const dataNav = () => Boolean(S.me) && (isAdmin() || Boolean(S.data?.files?.length));
+const onData = () => /^#\/data(\/|$)/.test(location.hash);
+const dataTarget = (userId) => (userId && userId !== S.me.id && isAdmin() && userById(userId) ? userId : null);
+const dataFor = (other) => (other ? (S.dataOf?.userId === other ? S.dataOf : null) : S.data);
+function openData(userId, force = false) {
+  const other = dataTarget(userId), cur = dataFor(other), meId = S.me.id;
+  if (cur && (cur.loading || (!force && Date.now() - cur.at < DATA_FRESH_MS))) return;
+  const hold = { state: 'ok', files: [], folder: '', error: '', ...cur, userId: other, loading: true };
+  if (other) S.dataOf = hold; else S.data = hold;
+  const shown = dataNav();
+  api('list', other ? { userId: other } : {}, 'hub-data')
+    .then((r) => ({ state: r.state, files: r.files ?? [], folder: r.folder ?? '', error: '' }), (e) => ({ state: 'error', files: [], folder: '', error: e.message || 'The data folder could not be read.' }))
+    .then((r) => {
+      if (!S.me || S.me.id !== meId) return; // signed out, or someone else signed in, while it loaded
+      const next = { ...r, userId: other, loading: false, at: Date.now() };
+      if (!other) S.data = next; else if (S.dataOf?.userId === other) S.dataOf = next; else return;
+      if ((onData() || shown !== dataNav()) && !$dlg.open && !$dlg2.open && !S.me.must_change_password) render();
+    });
+}
+
 const recipientsOf = (fileId) => S.recips.filter((r) => r.file_id === fileId).map((r) => r.user_id);
 const sentTo = (userId) => { const ids = new Set(S.recips.filter((r) => r.user_id === userId).map((r) => r.file_id)); return live().filter((f) => f.scope === 'direct' && ids.has(f.id)); };
 const downloadsOf = (fileId) => S.dl.get(fileId) ?? [];
@@ -237,7 +266,7 @@ function openedLabel(f) {
   if (!others.length) return 'not opened yet';
   const people = new Set(others.map((e) => e.actor_id));
   const last = others[0];
-  return people.size === 1 ? `downloaded by ${userName(last.actor_id)} ${fmtDate(last.at).toLowerCase()}` : `${peopleCount(people.size)} downloaded it`;
+  return people.size === 1 ? `downloaded by ${userName(last.actor_id)} ${fmtDateIn(last.at)}` : `${peopleCount(people.size)} downloaded it`;
 }
 
 function wasIn(f) {
@@ -270,6 +299,8 @@ const I = {
   trash: svg('<path d="M4 7h16"></path><path d="M9 7V4h6v3"></path><path d="M6 7l1 13h10l1-13"></path>', 16),
   x: svg('<path d="M6 6l12 12"></path><path d="M18 6L6 18"></path>', 14),
   link: svg('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"></path><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"></path>', 16),
+  clock: svg('<circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path>', 16),
+  data: svg('<ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"></path><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"></path>'),
 };
 
 // ------------------------------------------------------------------ shared pieces
@@ -299,7 +330,7 @@ function linkRows(links, withMaker) {
   return links.map((l) => {
     const [style, label] = linkState(l);
     const who = withMaker ? `<div class="who"><span class="avatar sm">${esc(initials(userName(l.created_by)))}</span><span class="cut">${esc(userName(l.created_by))}</span></div>` : '';
-    const used = `<div class="fn"><span class="muted">${l.download_count} of ${l.max_downloads}</span>${l.last_download_at ? `<span class="meta">last ${esc(fmtDate(l.last_download_at, true).toLowerCase())}</span>` : ''}</div>`;
+    const used = `<div class="fn"><span class="muted">${l.download_count} of ${l.max_downloads}</span>${l.last_download_at ? `<span class="meta">last ${esc(fmtDateIn(l.last_download_at, true))}</span>` : ''}</div>`;
     const end = label === 'Active' ? `<button type="button" class="btn" data-act="link-cancel" data-id="${l.id}">Cancel link</button>` : `<span class="status ${style}">${label}</span>`;
     return `<div class="fname"><span class="ext">${esc(extOf(l.file_name))}</span><span class="fn"><span class="nm" title="${esc(l.file_name)}">${esc(l.file_name)}</span>${l.note ? `<span class="meta">For: ${esc(l.note)}</span>` : ''}</span></div>${who}<div class="muted">${fmtDate(l.created_at)}</div><div class="${label === 'Active' ? 'strong' : 'muted'}">${esc(fmtWhen(l.expires_at))}</div>${used}<div class="acts">${end}</div>`;
   });
@@ -334,13 +365,14 @@ function shell(content) {
   };
   const newCount = collapse(sentTo(me.id)).filter(isNewForMe).length;
   const badge = newCount ? `<span class="chip new count">${newCount} new</span>` : '';
+  const dataLink = dataNav() ? link('#/data', 'My data', I.data) : ''; // shown once the person has data files; always for the admin
   let nav;
   if (isSuper()) {
-    nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${link('#/links', 'Outside links', I.link)}${link('#/bin', 'Recycle bin', I.bin)}</div>
+    nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${dataLink}${link('#/links', 'Outside links', I.link)}${link('#/bin', 'Recycle bin', I.bin)}</div>
       <div class="nav"><div class="nav-title">Departments</div>${S.depts.map((d) => tree(d.id, d.name)).join('')}</div>
       ${isAdmin() ? `<div class="nav"><div class="nav-title">Admin</div>${link('#/admin', 'Users', I.users)}</div>` : ''}`;
   } else {
-    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${tree(me.department_id, `${deptName(me.department_id)} shared`)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
+    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${tree(me.department_id, `${deptName(me.department_id)} shared`)}${link('#/my', 'My space', I.user, badge)}${dataLink}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
   }
   const roleLabel = me.role === 'admin' ? 'Admin' : me.role === 'hq' ? 'HQ' : (me.job_title || (me.role === 'designer' ? 'Designer' : deptName(me.department_id)));
   return `<div class="shell"><nav class="side" aria-label="Main">
@@ -379,7 +411,7 @@ function viewDept(node) {
   const teamRows = expand(shown, (f) => `<div>${fileCell(f)}</div><div class="who"><span class="avatar sm">${esc(initials(userName(f.owner_id)))}</span><span class="cut">${esc(userName(f.owner_id))}</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const folders = members.map((u) => {
     const own = team.filter((f) => f.owner_id === u.id);
-    const meta = own.length ? `${plural(own.length, 'file')} · last upload ${fmtDate(own[0].created_at).toLowerCase()}` : 'No files yet';
+    const meta = own.length ? `${plural(own.length, 'file')} · last upload ${fmtDateIn(own[0].created_at)}` : 'No files yet';
     return `<button type="button" class="folder${S.folder === u.id ? ' on' : ''}" data-act="folder" data-id="${u.id}" aria-pressed="${S.folder === u.id}"><span class="avatar">${esc(initials(u.full_name))}</span><span class="folder-text"><span class="folder-name">${esc(u.full_name)}${u.id === S.me.id ? '<span class="chip mine">Your folder</span>' : ''}</span><span class="small muted">${esc(meta)}</span></span></button>`;
   }).join('');
   const pills = !useSections ? '' : `<div class="pills" role="group" aria-label="Folders">${[['all', 'All'], ['general', 'General'], ...S.sections.map((x) => [x.id, x.name])].map(([id, label]) => {
@@ -494,6 +526,42 @@ function viewLinks() {
       <div class="muted">Every download link made for someone outside the hub, and who made it. A link opens one file, works for ${LINK_DAYS} days and up to ${LINK_DOWNLOADS} downloads. People can only link files they uploaded themselves. You can cancel any link.</div></div>
     <section class="card"><div class="card-head" style="align-items:center"><h2>${S.linkFilter === 'all' ? 'All links' : 'Links that work now'}</h2><div class="head-actions" style="gap:8px">${pill('active', `Active<span class="n">${working.length}</span>`)}${pill('all', `All<span class="n">${S.links.length}</span>`)}</div></div>
       ${table('minmax(0,1.5fr) minmax(0,1fr) 84px 110px 96px 150px', ['File', 'Made by', 'Made', 'Works until', 'Downloads', ''], linkRows(shown, true), S.linkFilter === 'all' ? 'Nobody has made an outside link yet.' : 'No outside link is working right now.', 860)}</section>`);
+}
+
+// A person's data folder: company data they are allowed to see, written by the nightly refresh. Read-only.
+function viewData(userId) {
+  const other = dataTarget(userId);
+  if (userId && userId !== S.me.id && !other) return viewNotFound();
+  const who = other ? userById(other) : S.me;
+  const d = dataFor(other), files = d?.files ?? [];
+  const total = files.reduce((sum, f) => sum + Number(f.size || 0), 0);
+  const newest = files.reduce((max, f) => Math.max(max, new Date(f.updatedAt).getTime() || 0), 0);
+  const stale = newest > 0 && Date.now() - newest > DATA_STALE_HOURS * 3600000;
+  const uid = other ? ` data-user="${other}"` : '';
+  const rows = files.map((f) => {
+    const cut = f.path.lastIndexOf('/'), name = f.path.slice(cut + 1), dir = cut > 0 ? f.path.slice(0, cut) : '';
+    return `<div class="fname"><span class="ext">${esc(extOf(name))}</span><span class="fn"><span class="nm" title="${esc(f.path)}">${esc(name)}</span>${dir ? `<span class="meta">${esc(dir)}</span>` : ''}<span class="meta m-only">${fmtDate(f.updatedAt, true)} · ${fmtSize(f.size)}</span></span></div><div class="muted">${fmtDate(f.updatedAt, true)}</div><div class="muted">${fmtSize(f.size)}</div><div class="acts"><button type="button" class="btn" data-act="data-download" data-path="${esc(f.path)}" aria-label="Download ${esc(name)}"${uid}>${I.download}<span class="btn-text">Download</span></button></div>`;
+  });
+  let empty = 'No data files in this folder yet. They appear after the nightly refresh.', problem = '', setup = '';
+  if (!d || (d.loading && !files.length)) empty = 'Reading the folder…';
+  else if (d.state === 'error') { empty = 'The folder could not be read.'; problem = d.error; }
+  else if (d.state === 'not_set_up') { empty = 'No data files yet.'; if (isAdmin()) setup = 'The data folders are not set up yet: the storage container "data" does not exist in the hub storage account. Nobody else sees a My data page until their folder has files.'; }
+  else if (d.state === 'no_access') { empty = 'The data folder cannot be read right now.'; problem = isAdmin() ? 'The hub is not allowed to read the storage container "data". Give the hub\'s Azure app (al-kima-hub) the Storage Blob Data Reader role on that container.' : 'The data folder cannot be read right now. Please tell the admin.'; }
+  const folder = d?.folder || String(who.email ?? '').trim().toLowerCase();
+  const log = S.events.filter((e) => e.action === 'download' && !e.file_id && String(e.file_name).startsWith(DATA_MARK) && (!other || e.file_owner_id === other)).slice(0, 15)
+    .map((e) => `<div class="receipt"><div><span class="strong">${esc(userName(e.actor_id))}</span> downloaded <span style="font-weight:500">${esc(String(e.file_name).slice(DATA_MARK.length))}</span>${e.file_owner_id && e.file_owner_id !== e.actor_id ? ` <span class="muted">from ${esc(userName(e.file_owner_id))}'s folder</span>` : ''}</div><div class="muted">${fmtDate(e.at, true)}</div></div>`).join('');
+  const picker = isAdmin() ? `<div class="field data-pick"><label for="data-user">Folder of</label><select class="input" id="data-user">${S.users.map((u) => `<option value="${u.id}"${u.id === who.id ? ' selected' : ''}>${esc(u.full_name)}${u.id === S.me.id ? ' (me)' : ''}</option>`).join('')}</select></div>` : '';
+  return shell(`
+    <div class="head"><div class="head-text"><div class="eyebrow">${other ? '<a href="#/data" style="text-decoration:underline">My data</a> · Admin view' : 'Read-only'}</div><h1>${other ? `Data: ${esc(who.full_name)}` : 'My data'}</h1>
+      <div class="muted">${other ? 'This is exactly what this person sees on their My data page.' : 'A copy of the company data you are allowed to see, refreshed every night.'} Download a file to work with it. Nothing here can be changed, uploaded or shared by link, and every download is recorded.</div></div>
+      <div class="head-actions">${picker}${files.length > 1 ? `<button type="button" class="btn primary" data-act="data-zip"${uid}>${I.download}Download all</button>` : ''}</div></div>
+    ${problem ? `<div class="notice err" role="alert">${esc(problem)}</div>` : ''}
+    ${setup ? `<div class="notice">${I.data}<span>${esc(setup)}</span></div>` : ''}
+    ${stale ? `<div class="notice">${I.clock}<span>These files were last refreshed <strong>${esc(fmtDateIn(newest, true))}</strong>. The nightly refresh may not have run${isAdmin() ? '' : '; tell the admin if this does not change'}.</span></div>` : ''}
+    <section class="card"><div class="card-head" style="align-items:center"><h2>Files</h2><div class="small muted">${files.length ? `${plural(files.length, 'file')} · ${fmtSize(total)} · refreshed ${esc(fmtDateIn(newest, true))} · ` : ''}<button type="button" class="linkish" data-act="data-refresh"${uid}>${d?.loading ? 'Reading…' : 'Check again'}</button></div></div>
+      <div class="data-table">${table('minmax(0,1fr) 130px 84px 140px', ['File', 'Refreshed', 'Size', ''], rows, empty, 560)}</div>
+      ${isAdmin() ? `<div class="card-foot small muted">Folder in storage: <code>data/${esc(folder)}/</code></div>` : ''}</section>
+    ${isSuper() ? `<section class="card"><div class="card-head"><h2>Data downloads</h2><div class="small muted">${other ? `From ${esc(who.full_name)}'s folder` : 'Who took which data file'}, newest first</div></div>${log || '<div class="empty">No data downloads yet.</div>'}</section>` : ''}`);
 }
 
 function viewUser(userId) {
@@ -702,6 +770,7 @@ function render() {
   else if (parts[0] === 'designs') html = viewDesigns();
   else if (parts[0] === 'user') html = viewUser(parts[1]);
   else if (parts[0] === 'links') html = viewLinks();
+  else if (parts[0] === 'data') { openData(parts[1]); html = viewData(parts[1]); }
   else if (parts[0] === 'bin') html = viewBin();
   else if (parts[0] === 'admin') html = viewAdmin();
   else html = viewNotFound();
@@ -959,21 +1028,19 @@ async function runUploads() {
   if (U.host === 'dialog' && !failed) closeDialog(); else { render(); if (U.host === 'dialog') renderUploader(); }
 }
 
-// Zips a folder in the browser. Streams straight to disk where the browser allows it.
-async function downloadBundle(bundleId, label) {
+// Zips files in the browser. Streams straight to disk where the browser allows it.
+async function saveZip(label, total, getFiles, oneByOne) {
   const name = (label || 'folder').replace(/[\\/:*?"<>|]+/g, '_').trim() || 'folder';
-  const known = live().filter((f) => f.bundle_id === bundleId);
-  const total = known.reduce((sum, f) => sum + Number(f.size_bytes || 0), 0);
   let handle = null;
   if (window.showSaveFilePicker) {
     try { handle = await window.showSaveFilePicker({ suggestedName: `${name}.zip`, types: [{ description: 'Zip archive', accept: { 'application/zip': ['.zip'] } }] }); } catch (e) { if (e.name === 'AbortError') return; handle = null; }
   }
   if (!handle && total > ZIP_MEMORY_LIMIT) {
-    toast(`This folder is ${fmtSize(total)}, too large to zip in this browser. Use Chrome or Edge on a computer, or press Show files and download them one by one.`, true);
+    toast(`This folder is ${fmtSize(total)}, too large to zip in this browser. Use Chrome or Edge on a computer, or ${oneByOne}.`, true);
     return;
   }
   toast('Preparing the folder…');
-  const { files } = await api('bundle-links', { bundleId });
+  const files = await getFiles();
   const { downloadZip } = await import(ZIP_LIB);
   let n = 0;
   async function* entries() {
@@ -994,6 +1061,19 @@ async function downloadBundle(bundleId, label) {
   }
   toast(`${name}.zip is ready.`);
   loadData().then(() => { if (!$dlg.open) render(); }).catch(() => {});
+}
+
+// A folder someone uploaded.
+async function downloadBundle(bundleId, label) {
+  const total = live().filter((f) => f.bundle_id === bundleId).reduce((sum, f) => sum + Number(f.size_bytes || 0), 0);
+  await saveZip(label, total, async () => (await api('bundle-links', { bundleId })).files, 'press Show files and download them one by one');
+}
+
+// Every file of a data folder: my own, or the one the admin has open.
+async function downloadData(userId) {
+  const other = dataTarget(userId), who = other ? userById(other) : S.me;
+  const total = (dataFor(other)?.files ?? []).reduce((sum, f) => sum + Number(f.size || 0), 0);
+  await saveZip(`Data ${who.full_name}`, total, async () => (await api('links', other ? { userId: other } : {}, 'hub-data')).files, 'download the files one by one');
 }
 
 // ------------------------------------------------------------------ actions
@@ -1019,6 +1099,16 @@ async function act(el) {
       case 'delete-bundle': if (confirm('Move this folder and all its files to the recycle bin? It can be restored for 7 days.')) { await api('bundle-delete', { bundleId: id }); toast('Folder moved to the recycle bin.'); await refresh(); } break;
       case 'restore-bundle': await api('bundle-restore', { bundleId: id }); toast('Folder restored.'); await refresh(); break;
       case 'purge-bundle': if (confirm('Delete this folder and its files forever? This cannot be undone.')) { el.disabled = true; let r; do { r = await api('bundle-purge', { bundleId: id }); } while (r.remaining > 0); toast('Folder deleted forever.'); await refresh(); } break;
+      case 'data-download': {
+        el.disabled = true;
+        const { url } = await api('download', { path: el.dataset.path, ...(el.dataset.user ? { userId: el.dataset.user } : {}) }, 'hub-data');
+        const a = document.createElement('a'); a.href = url; a.rel = 'noopener'; document.body.appendChild(a); a.click(); a.remove();
+        el.disabled = false;
+        loadData().then(() => { if (!$dlg.open) render(); }).catch(() => {});
+        break;
+      }
+      case 'data-zip': el.disabled = true; try { await downloadData(el.dataset.user); } finally { el.disabled = false; } break;
+      case 'data-refresh': openData(el.dataset.user, true); render(); break;
       case 'folder': S.folder = id || null; render(); break;
       case 'section': S.sec = id || 'all'; render(); break;
       case 'user-form': openUserForm(id); break;
@@ -1125,6 +1215,10 @@ document.addEventListener('input', (e) => {
   document.querySelectorAll('.rows .row:not(.th)').forEach((row) => { row.hidden = Boolean(term) && !(row.querySelector('.nm')?.textContent ?? '').toLowerCase().includes(term); });
 });
 
+document.addEventListener('change', (e) => {
+  if (e.target.id === 'data-user') location.hash = e.target.value === S.me?.id ? '#/data' : `#/data/${e.target.value}`;
+});
+
 $dlg.addEventListener('cancel', (e) => { e.preventDefault(); closeDialog(); });
 $dlg2.addEventListener('close', () => { $dlg2.innerHTML = ''; });
 $dlg2.addEventListener('change', (e) => { if (['uf-dept', 'uf-role', 'uf-all'].includes(e.target.id)) paintUserForm(); });
@@ -1154,12 +1248,13 @@ async function enter(user) {
   if (me.must_change_password) { viewSetPassword(); return; }
   await loadData();
   render();
+  if (!onData()) openData(null); // decides whether "My data" shows in the menu
   api('sweep').catch(() => {});
 }
 
 sb.auth.onAuthStateChange((event, session) => {
   if (P.on) return; // a download link is open: no sign-in screens, whoever is or is not signed in
-  if (event === 'SIGNED_OUT') { Object.assign(S, { user: null, me: null, files: [], users: [], events: [], recips: [], links: [], temp: null }); if ($dlg.open) $dlg.close(); closeUserForm(); viewSignIn(); return; }
+  if (event === 'SIGNED_OUT') { Object.assign(S, { user: null, me: null, files: [], users: [], events: [], recips: [], links: [], temp: null, data: null, dataOf: null }); if ($dlg.open) $dlg.close(); closeUserForm(); viewSignIn(); return; }
   if (event === 'INITIAL_SESSION' && !session) { viewSignIn(); return; }
   if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session?.user && (!S.me || S.me.id !== session.user.id)) {
     // Defer: Supabase asks callers not to await its own client inside this callback.

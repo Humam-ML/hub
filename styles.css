@@ -111,6 +111,12 @@ select.input { padding: 0 10px; }
 .dept strong { font-size: 16px; font-weight: 600; display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
 a.dept:hover { border-color: var(--blue); }
 .dept .foot { margin-top: auto; }
+.card-foot { padding: 12px 20px 16px; border-top: 1px solid var(--line-soft); }
+.card-foot code { font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 12px; overflow-wrap: anywhere; }
+.m-only { display: none; }
+.field.data-pick { flex-direction: row; align-items: center; gap: 10px; }
+.field.data-pick label { white-space: nowrap; color: var(--muted); }
+.field.data-pick .input { width: auto; min-width: 200px; max-width: 260px; }
 .receipt { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 16px; padding: 12px 20px; border-top: 1px solid var(--line-soft); }
 
 /* forms */
@@ -200,3 +206,14 @@ dialog::backdrop { background: rgba(24, 33, 43, .45); }
 .fname.child { padding-left: 28px; }
 .pick-row { display: flex; flex-wrap: wrap; justify-content: center; gap: 8px; }
 .upfile svg { vertical-align: -3px; }
+/* The data table on a phone: the file name with its facts underneath, and a one-tap download. No sideways scroll. */
+@media (max-width: 640px) {
+  .data-table .rows { min-width: 0 !important; }
+  .data-table .row { grid-template-columns: minmax(0, 1fr) auto; }
+  .data-table .row > :nth-child(2), .data-table .row > :nth-child(3) { display: none; }
+  .data-table .m-only { display: block; }
+  .data-table .btn-text { display: none; }
+  .data-table .btn { min-width: 44px; justify-content: center; padding: 0 12px; }
+  .field.data-pick { flex: 1 1 100%; }
+  .field.data-pick .input { flex: 1; max-width: none; }
+}
