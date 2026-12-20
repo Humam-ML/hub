@@ -6,6 +6,7 @@ import { SUPABASE_URL, SUPABASE_KEY } from './config.js';
 const sb = createClient(SUPABASE_URL, SUPABASE_KEY);
 const $app = document.getElementById('app');
 const $dlg = document.getElementById('dlg');
+const $dlg2 = document.getElementById('dlg2');
 const $toast = document.getElementById('toast');
 const RETENTION_DAYS = 7;
 const ZIP_LIB = 'https://cdn.jsdelivr.net/npm/client-zip@2.6.0/index.js';
@@ -13,13 +14,15 @@ const ZIP_MEMORY_LIMIT = 1024 ** 3; // largest folder zipped in memory when the 
 const UPLOAD_WORKERS = 3;
 const JUNK = /^(\.DS_Store|Thumbs\.db|desktop\.ini|\._.*)$/i;
 const DAY = 86400000;
+const REGIONS = ['BGD', 'KRG'];
 
 const S = {
   user: null, me: null, depts: [], users: [], files: [], recips: [], events: [],
-  folder: null, hqFilter: 'all', temp: null, open: new Set(), dl: new Map(),
+  companies: [], sections: [], userCos: [],
+  folder: null, sec: 'all', hqFilter: 'all', temp: null, open: new Set(), dl: new Map(),
 };
 // Upload panel state (one panel at a time: inline on My space, or in the dialog).
-const U = { host: null, title: '', lock: false, scope: 'private', deptId: null, label: '', recipients: new Set(), files: [], busy: false };
+const U = { host: null, title: '', lock: false, scope: 'private', deptId: null, region: null, companyId: null, sectionId: null, label: '', recipients: new Set(), files: [], busy: false };
 
 // ------------------------------------------------------------------ helpers
 
@@ -38,6 +41,67 @@ const initials = (name) => String(name ?? '?').trim().split(/\s+/).slice(0, 2).m
 const extOf = (name) => { const m = /\.([A-Za-z0-9]{1,5})$/.exec(name ?? ''); return m ? m[1].toUpperCase() : 'FILE'; };
 const plural = (n, word) => `${n} ${word}${n === 1 ? '' : 's'}`;
 const peopleCount = (n) => (n === 1 ? '1 person' : `${n} people`);
+
+// The tree of spaces: department -> region -> company line. A node is { deptId, region, companyId }.
+const companyName = (id) => S.companies.find((c) => c.id === id)?.name ?? '';
+const sectionName = (id) => S.sections.find((s) => s.id === id)?.name ?? '';
+const companiesOf = (userId) => S.userCos.filter((r) => r.user_id === userId).map((r) => r.company_id);
+const inRegion = (u, region) => u.region === 'ALL' || u.region === region;
+const onLine = (u, companyId) => Boolean(u.all_companies) || S.userCos.some((r) => r.user_id === u.id && r.company_id === companyId);
+const belongs = (u, node) => (!node.region || inRegion(u, node.region)) && (!node.companyId || onLine(u, node.companyId));
+const fileNode = (f) => ({ deptId: f.department_id, region: f.region ?? null, companyId: f.company_id ?? null });
+const atNode = (f, node) => f.department_id === node.deptId && (f.region ?? null) === (node.region ?? null) && (f.company_id ?? null) === (node.companyId ?? null);
+const nodeHref = (n) => `#/dept/${n.deptId}${n.region ? `/r/${n.region}` : ''}${n.companyId ? `/c/${n.companyId}` : ''}`;
+const nodeLabel = (n) => [deptName(n.deptId), n.region, n.companyId ? companyName(n.companyId) : ''].filter(Boolean).join(' · ');
+
+// Regions of a department that the signed-in person may open.
+function regionsOf(deptId) {
+  if (!deptById(deptId)?.has_regions) return [];
+  if (isSuper() || isDesigner()) return REGIONS;
+  return S.me.department_id === deptId ? REGIONS.filter((r) => inRegion(S.me, r)) : [];
+}
+
+// Company lines under a region: only lines that have people or files there, and only the viewer's own lines.
+function linesOf(deptId, region) {
+  const staff = new Set(S.users.filter((u) => u.is_active && u.department_id === deptId && inRegion(u, region)).map((u) => u.id));
+  const used = new Set(S.userCos.filter((r) => staff.has(r.user_id)).map((r) => r.company_id));
+  for (const f of S.files) if (!f.deleted_at && f.department_id === deptId && f.region === region && f.company_id) used.add(f.company_id);
+  const everything = isSuper() || isDesigner();
+  return S.companies.filter((c) => used.has(c.id) && (everything || onLine(S.me, c.id)));
+}
+
+// Every node of the signed-in person's own department that they can share into.
+function myNodes() {
+  const base = { deptId: S.me.department_id, region: null, companyId: null };
+  const out = [base];
+  if (isDesigner()) return out;
+  for (const r of regionsOf(base.deptId)) {
+    out.push({ ...base, region: r });
+    for (const c of linesOf(base.deptId, r)) out.push({ ...base, region: r, companyId: c.id });
+  }
+  return out;
+}
+
+function parseNode(parts) {
+  return { deptId: parts[1], region: parts[2] === 'r' ? parts[3] ?? '' : null, companyId: parts[2] === 'r' && parts[4] === 'c' ? parts[5] ?? '' : null };
+}
+
+function nodeAllowed(node) {
+  if (!deptById(node.deptId) || (!isSuper() && node.deptId !== S.me.department_id)) return false;
+  if (node.region !== null && !regionsOf(node.deptId).includes(node.region)) return false;
+  return node.companyId === null || linesOf(node.deptId, node.region).some((c) => c.id === node.companyId);
+}
+
+// What a person may see, in words, for the admin and overview tables.
+function scopeLabel(u) {
+  if (superUser(u)) return 'Everything';
+  if (u.role === 'designer') return 'Designs only';
+  if (!deptById(u.department_id)?.has_regions) return 'Whole department';
+  const lines = companiesOf(u.id).map(companyName).filter(Boolean);
+  if (!u.region && !u.all_companies && !lines.length) return 'Department level only';
+  const region = u.region === 'ALL' ? 'All regions' : u.region || 'No region';
+  return `${region} · ${u.all_companies ? 'all lines' : lines.length > 2 ? `${lines.slice(0, 2).join(', ')} +${lines.length - 2}` : lines.join(', ') || 'no line'}`;
+}
 
 function fmtSize(bytes) {
   const n = Number(bytes) || 0;
@@ -65,8 +129,11 @@ let toastTimer;
 function toast(message, isError = false) {
   $toast.textContent = message;
   $toast.className = `show${isError ? ' err' : ''}`;
+  // Shown as a popover where the browser supports it, so the message sits above an open dialog.
+  const popover = (open) => { try { if ($toast.matches(':popover-open')) $toast.hidePopover(); if (open) $toast.showPopover(); } catch { /* plain toast */ } };
+  if ($toast.showPopover) popover(true);
   clearTimeout(toastTimer);
-  toastTimer = setTimeout(() => { $toast.className = ''; }, isError ? 7000 : 3500);
+  toastTimer = setTimeout(() => { $toast.className = ''; if ($toast.showPopover) popover(false); }, isError ? 7000 : 3500);
 }
 
 async function api(action, payload = {}) {
@@ -93,16 +160,20 @@ async function fetchAll(table, orderings, maxPages = 20) {
 }
 
 async function loadData() {
-  const [depts, users, files, recips, events] = await Promise.all([
+  const [depts, users, files, recips, events, companies, sections, userCos] = await Promise.all([
     fetchAll('hub_departments', [['name', true]]),
     fetchAll('hub_users', [['full_name', true], ['id', true]]),
     fetchAll('hub_files', [['created_at', false], ['id', true]]),
     fetchAll('hub_file_recipients', [['file_id', true], ['user_id', true]]),
     fetchAll('hub_events', [['id', false]], 5),
+    fetchAll('hub_companies', [['name', true]]),
+    fetchAll('hub_sections', [['sort', true], ['name', true]]),
+    fetchAll('hub_user_companies', [['user_id', true], ['company_id', true]]),
   ]);
   const dl = new Map();
   for (const e of events) if (e.action === 'download' && e.file_id) { if (!dl.has(e.file_id)) dl.set(e.file_id, []); dl.get(e.file_id).push(e); }
-  Object.assign(S, { depts, users, files: files.filter((f) => f.status === 'active'), recips, events, dl });
+  Object.assign(S, { depts, users, files: files.filter((f) => f.status === 'active'), recips, events, dl, companies, sections, userCos });
+  if (S.me) S.me = users.find((u) => u.id === S.me.id) ?? S.me; // picks up a region or company change made by the admin
 }
 
 const recipientsOf = (fileId) => S.recips.filter((r) => r.file_id === fileId).map((r) => r.user_id);
@@ -130,9 +201,9 @@ const expand = (files, cells) => collapse(files).flatMap((e) => [cells(e), ...(e
 
 function visibilityLabel(f) {
   if (f.scope === 'private') return 'You and HQ';
-  if (f.scope === 'dept_member') return `Everyone in ${deptName(f.department_id)}`;
-  if (f.scope === 'dept_hq') return `${deptName(f.department_id)} · From HQ`;
-  if (f.scope === 'dept_design') return `${deptName(f.department_id)} · Designs${f.folder_label ? ` · ${f.folder_label}` : ''}`;
+  if (f.scope === 'dept_member') return `Everyone in ${nodeLabel(fileNode(f))}`;
+  if (f.scope === 'dept_hq') return `${nodeLabel(fileNode(f))} · From HQ${f.section_id ? ` · ${sectionName(f.section_id)}` : ''}`;
+  if (f.scope === 'dept_design') return `${nodeLabel(fileNode(f))} · Designs${f.folder_label ? ` · ${f.folder_label}` : ''}`;
   const names = recipientsOf(f.id).map(userName);
   return `Sent to ${names.slice(0, 2).join(', ')}${names.length > 2 ? ` +${names.length - 2}` : ''}`;
 }
@@ -147,11 +218,17 @@ function openedLabel(f) {
 
 function wasIn(f) {
   const owner = userName(f.owner_id);
-  if (f.scope === 'dept_hq') return `${deptName(f.department_id)} · From HQ`;
-  if (f.scope === 'dept_design') return `${deptName(f.department_id)} · Designs`;
-  if (f.scope === 'dept_member') return `${deptName(f.department_id)} · ${owner}`;
+  if (f.scope === 'dept_hq') return `${nodeLabel(fileNode(f))} · From HQ${f.section_id ? ` · ${sectionName(f.section_id)}` : ''}`;
+  if (f.scope === 'dept_design') return `${nodeLabel(fileNode(f))} · Designs`;
+  if (f.scope === 'dept_member') return `${nodeLabel(fileNode(f))} · ${owner}`;
   if (f.scope === 'direct') return `Sent files · ${owner}`;
   return `My space · ${owner}`;
+}
+
+// The same, as a two-line table cell: region on top, company lines underneath.
+function scopeCell(u) {
+  const [first, ...rest] = scopeLabel(u).split(' · ');
+  return `<div class="fn" title="${esc(scopeLabel(u))}"><span class="cut muted">${esc(first)}</span>${rest.length ? `<span class="meta">${esc(rest.join(' · '))}</span>` : ''}</div>`;
 }
 
 // ------------------------------------------------------------------ icons
@@ -189,23 +266,42 @@ function fileActions(f) {
   return `<div class="acts"><button type="button" class="btn" data-act="download" data-id="${f.id}">${I.download}Download</button>${canManage(f) ? `<button type="button" class="btn icon" data-act="delete" data-id="${f.id}" aria-label="Delete ${esc(f.name)}">${I.trash}</button>` : ''}</div>`;
 }
 
-function table(cols, headers, rows, emptyText) {
+function table(cols, headers, rows, emptyText, minWidth = 0) {
   const head = `<div class="row th" style="--cols:${cols}">${headers.map((h) => `<div>${esc(h)}</div>`).join('')}</div>`;
-  return `<div class="scroll-x"><div class="rows">${head}${rows.length ? rows.map((r) => `<div class="row" style="--cols:${cols}">${r}</div>`).join('') : `<div class="empty">${esc(emptyText)}</div>`}</div></div>`;
+  return `<div class="scroll-x"><div class="rows"${minWidth ? ` style="min-width:${minWidth}px"` : ''}>${head}${rows.length ? rows.map((r) => `<div class="row" style="--cols:${cols}">${r}</div>`).join('') : `<div class="empty">${esc(emptyText)}</div>`}</div></div>`;
 }
 
 function shell(content) {
   const me = S.me, route = location.hash || '#/';
-  const link = (href, label, icon, extra = '') => `<a href="${href}"${route === href || (href !== '#/' && route.startsWith(href + '/')) ? ' class="on" aria-current="page"' : ''}>${icon}${esc(label)}${extra}</a>`;
+  const under = (href) => route === href || route.startsWith(`${href}/`);
+  const link = (href, label, icon, extra = '', cls = '') => {
+    const state = route === href ? 'on' : href !== '#/' && under(href) ? 'anc' : '';
+    const classes = [cls, state].filter(Boolean).join(' ');
+    return `<a href="${href}"${classes ? ` class="${classes}"` : ''}${state === 'on' ? ' aria-current="page"' : ''}>${icon}${esc(label)}${extra}</a>`;
+  };
+  // A department with its regions and company lines underneath. Long trees open one region at a time.
+  const tree = (deptId, label) => {
+    const base = { deptId, region: null, companyId: null };
+    let out = link(nodeHref(base), label, I.folder);
+    const regions = regionsOf(deptId);
+    if (!regions.length || (isSuper() && !under(nodeHref(base)))) return out;
+    const total = regions.reduce((sum, r) => sum + linesOf(deptId, r).length, 0);
+    for (const r of regions) {
+      const node = { ...base, region: r };
+      out += link(nodeHref(node), r, '', '', 'sub');
+      if (total <= 6 || under(nodeHref(node))) out += linesOf(deptId, r).map((c) => link(nodeHref({ ...node, companyId: c.id }), c.name, '', '', 'sub2')).join('');
+    }
+    return out;
+  };
   const newCount = collapse(sentTo(me.id)).filter(isNewForMe).length;
   const badge = newCount ? `<span class="chip new count">${newCount} new</span>` : '';
   let nav;
   if (isSuper()) {
     nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>
-      <div class="nav"><div class="nav-title">Departments</div>${S.depts.map((d) => link(`#/dept/${d.id}`, d.name, I.folder)).join('')}</div>
+      <div class="nav"><div class="nav-title">Departments</div>${S.depts.map((d) => tree(d.id, d.name)).join('')}</div>
       ${isAdmin() ? `<div class="nav"><div class="nav-title">Admin</div>${link('#/admin', 'Users', I.users)}</div>` : ''}`;
   } else {
-    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${link(`#/dept/${me.department_id}`, `${deptName(me.department_id)} shared`, I.folder)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
+    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${tree(me.department_id, `${deptName(me.department_id)} shared`)}${link('#/my', 'My space', I.user, badge)}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
   }
   const roleLabel = me.role === 'admin' ? 'Admin' : me.role === 'hq' ? 'HQ' : (me.job_title || (me.role === 'designer' ? 'Designer' : deptName(me.department_id)));
   return `<div class="shell"><nav class="side" aria-label="Main">
@@ -217,20 +313,29 @@ function shell(content) {
 
 // ------------------------------------------------------------------ views
 
-function viewDept(deptId) {
-  const dept = deptById(deptId);
-  if (!dept || (!isSuper() && deptId !== S.me.department_id)) return viewNotFound();
-  const mine = S.me.department_id === deptId;
-  const files = live().filter((f) => f.department_id === deptId);
-  const fromHq = files.filter((f) => f.scope === 'dept_hq');
+function viewDept(node) {
+  if (!nodeAllowed(node)) return viewNotFound();
+  const dept = deptById(node.deptId);
+  const top = !node.region;
+  const line = node.companyId ? companyName(node.companyId) : '';
+  const mine = S.me.department_id === node.deptId && belongs(S.me, node);
+  const files = live().filter((f) => atNode(f, node));
+  const hqAll = files.filter((f) => f.scope === 'dept_hq');
   const team = files.filter((f) => f.scope === 'dept_member');
   const designs = files.filter((f) => f.scope === 'dept_design');
-  const members = S.users.filter((u) => u.department_id === deptId && u.is_active);
+  const members = S.users.filter((u) => u.department_id === node.deptId && u.is_active && belongs(u, node));
   if (S.folder && !members.some((m) => m.id === S.folder)) S.folder = null;
+  // The standard folders (AI skills, AMS, ...) exist at department level only.
+  const useSections = top && S.sections.length > 0;
+  if (!useSections || !(S.sec === 'all' || S.sec === 'general' || S.sections.some((x) => x.id === S.sec))) S.sec = 'all';
+  const inSection = (id) => hqAll.filter((f) => (id === 'all' ? true : id === 'general' ? !f.section_id : f.section_id === id));
+  const fromHq = inSection(S.sec);
   const shown = S.folder ? team.filter((f) => f.owner_id === S.folder) : team;
   const cols = 'minmax(0,2.6fr) minmax(0,1.5fr) 110px 80px 190px';
+  const wide = 'minmax(0,2.4fr) minmax(0,1.1fr) minmax(0,1.1fr) 110px 80px 190px';
+  const hqWide = 'minmax(0,2fr) minmax(0,.9fr) minmax(0,1.5fr) 110px 80px 190px';
 
-  const hqRows = expand(fromHq, (f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(userName(f.owner_id))} <span class="tag">HQ</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const hqRows = expand(fromHq, (f) => `<div>${fileCell(f, '', isNewForMe(f))}</div>${useSections ? `<div class="cut muted">${esc(sectionName(f.section_id) || 'General')}</div>` : ''}<div class="cut muted">${esc(userName(f.owner_id))} <span class="tag">HQ</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const designRows = expand(designs, (f) => `<div>${fileCell(f, '', isNewForMe(f))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="cut muted">${esc(userName(f.owner_id))}</div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const teamRows = expand(shown, (f) => `<div>${fileCell(f)}</div><div class="who"><span class="avatar sm">${esc(initials(userName(f.owner_id)))}</span><span class="cut">${esc(userName(f.owner_id))}</span></div><div class="muted">${fmtDate(f.created_at, true)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   const folders = members.map((u) => {
@@ -238,22 +343,47 @@ function viewDept(deptId) {
     const meta = own.length ? `${plural(own.length, 'file')} · last upload ${fmtDate(own[0].created_at).toLowerCase()}` : 'No files yet';
     return `<button type="button" class="folder${S.folder === u.id ? ' on' : ''}" data-act="folder" data-id="${u.id}" aria-pressed="${S.folder === u.id}"><span class="avatar">${esc(initials(u.full_name))}</span><span class="folder-text"><span class="folder-name">${esc(u.full_name)}${u.id === S.me.id ? '<span class="chip mine">Your folder</span>' : ''}</span><span class="small muted">${esc(meta)}</span></span></button>`;
   }).join('');
+  const pills = !useSections ? '' : `<div class="pills" role="group" aria-label="Folders">${[['all', 'All'], ['general', 'General'], ...S.sections.map((x) => [x.id, x.name])].map(([id, label]) => {
+    const count = collapse(inSection(id)).length;
+    return `<button type="button" class="pill${S.sec === id ? ' on' : ''}" data-act="section" data-id="${id}" aria-pressed="${S.sec === id}">${esc(label)}${count ? `<span class="n">${count}</span>` : ''}</button>`;
+  }).join('')}</div>`;
+
+  // The level below: regions of a department, or company lines of a region.
+  const kids = top ? regionsOf(node.deptId).map((r) => ({ ...node, region: r })) : node.companyId ? [] : linesOf(node.deptId, node.region).map((c) => ({ ...node, companyId: c.id }));
+  const kidCards = kids.map((k) => {
+    const inside = live().filter((f) => f.department_id === k.deptId && f.region === k.region && (!k.companyId || f.company_id === k.companyId));
+    const people = S.users.filter((u) => u.is_active && u.department_id === k.deptId && belongs(u, k)).length;
+    const fresh = collapse(inside.filter((f) => f.scope !== 'dept_member')).filter(isNewForMe).length;
+    return `<a class="dept" href="${nodeHref(k)}"><strong>${esc(k.companyId ? companyName(k.companyId) : k.region)}${fresh ? ` <span class="chip new">${fresh} new</span>` : ''}</strong><span class="small muted">${k.companyId ? `Company line in ${esc(k.region)}` : 'Region and its company lines'}</span><span class="small muted foot">${peopleCount(people)} · ${plural(collapse(inside).length, 'file')}</span></a>`;
+  }).join('');
+  const kidsBlock = node.companyId || (top && !kids.length) ? '' : `<section><div class="card-head" style="padding:0 0 14px"><h2>${top ? 'Regions' : 'Company lines'}</h2><div class="small muted">${top ? 'Files meant for one region or one company line are kept inside' : `Files meant for one company line in ${esc(node.region)} are kept inside`}</div></div>
+      ${kids.length ? `<div class="depts">${kidCards}</div>` : `<div class="muted">${isSuper() ? 'No company line has people in this region yet. Set company lines for a person on the Users page.' : 'You are not on a company line in this region.'}</div>`}</section>`;
+
+  const home = { deptId: node.deptId, region: null, companyId: null };
+  const eyebrow = top ? esc(dept.name) : `<span class="crumbs"><a href="${nodeHref(home)}">${esc(dept.name)}</a> › ${node.companyId ? `<a href="${nodeHref({ ...home, region: node.region })}">${esc(node.region)}</a> › ${esc(line)}` : esc(node.region)}</span>`;
+  const title = top ? `${dept.name} shared` : node.companyId ? `${line} · ${node.region}` : `${dept.name} · ${node.region}`;
+  const audience = top ? `Only ${dept.name} managers and HQ can see these files.` : node.companyId ? `Only ${dept.name} managers on ${line} in ${node.region}, and HQ, can see these files.` : `Only ${dept.name} managers in ${node.region}, and HQ, can see these files.`;
+  const target = top ? dept.name : node.companyId ? line : node.region;
+  const where = `${node.region ? ` data-region="${esc(node.region)}"` : ''}${node.companyId ? ` data-company="${esc(node.companyId)}"` : ''}`;
+  const picked = useSections && S.sec !== 'all' && S.sec !== 'general' ? ` data-section="${esc(S.sec)}"` : '';
+  const hqEmpty = picked ? `Nothing in ${sectionName(S.sec)} yet.` : S.sec === 'general' ? 'No files outside the folders yet.' : top ? 'HQ has not shared any files with this department yet.' : 'HQ has not shared any files here yet.';
 
   return shell(`
-    <div class="head"><div class="head-text"><div class="eyebrow">${esc(dept.name)}</div><h1>${esc(dept.name)} shared</h1><div class="muted">Only ${esc(dept.name)} managers and HQ can see these files.</div></div>
+    <div class="head"><div class="head-text"><div class="eyebrow">${eyebrow}</div><h1>${esc(title)}</h1><div class="muted">${esc(audience)}</div></div>
       <div class="head-actions">
         <label class="sr" for="q">Search files</label><input class="input" id="q" type="search" placeholder="Search files" style="width:220px" autocomplete="off">
-        ${isSuper() ? `<button type="button" class="btn${mine ? '' : ' primary'}" data-act="upload" data-scope="dept_hq" data-dept="${dept.id}">${I.upload}Upload for ${esc(dept.name)}</button>` : ''}
-        ${mine ? `<button type="button" class="btn primary" data-act="upload" data-scope="dept_member">${I.upload}Upload to my folder</button>` : ''}
+        ${isSuper() ? `<button type="button" class="btn${mine ? '' : ' primary'}" data-act="upload" data-scope="dept_hq" data-dept="${dept.id}"${where}${picked}>${I.upload}Upload for ${esc(target)}</button>` : ''}
+        ${mine ? `<button type="button" class="btn primary" data-act="upload" data-scope="dept_member"${where}>${I.upload}Upload to my folder</button>` : ''}
       </div></div>
-    <section class="card"><div class="card-head"><h2>From HQ</h2><div class="small muted">Only HQ can add or remove files here</div></div>
-      ${table(cols, ['File', 'Uploaded by', 'Date', 'Size', ''], hqRows, 'HQ has not shared any files with this department yet.')}</section>
+    ${kidsBlock}
+    <section class="card"><div class="card-head"><h2>From HQ</h2><div class="small muted">Only HQ can add or remove files here</div>${pills}</div>
+      ${table(useSections ? hqWide : cols, useSections ? ['File', 'Folder', 'Uploaded by', 'Date', 'Size', ''] : ['File', 'Uploaded by', 'Date', 'Size', ''], hqRows, hqEmpty, useSections ? 900 : 780)}</section>
     <section class="card"><div class="card-head"><h2>Designs</h2><div class="small muted">Only the designer can add files here</div></div>
-      ${table('minmax(0,2.4fr) minmax(0,1.1fr) minmax(0,1.1fr) 110px 80px 190px', ['File', 'Folder', 'Designer', 'Date', 'Size', ''], designRows, 'No designs have been delivered to this department yet.')}</section>
+      ${table(wide, ['File', 'Folder', 'Designer', 'Date', 'Size', ''], designRows, top ? 'No designs have been delivered to this department yet.' : 'No designs have been delivered here yet.', 900)}</section>
     <section><div class="card-head" style="padding:0 0 14px"><h2>Team folders</h2><div class="small muted">Each manager uploads into the folder with their name, so the sender is always clear</div></div>
-      <div class="folders">${folders || '<div class="muted">No managers in this department yet.</div>'}</div></section>
+      <div class="folders">${folders || `<div class="muted">${top ? 'No managers in this department yet.' : 'Nobody is assigned here yet.'}</div>`}</div></section>
     <section class="card"><div class="card-head"><h2>${S.folder ? `${esc(userName(S.folder))}'s folder` : 'Latest from the team'}</h2>${S.folder ? '<button type="button" class="linkish" data-act="folder" data-id="">Show all folders</button>' : '<div class="small muted">Newest uploads across all team folders</div>'}</div>
-      ${table(cols, ['File', 'From folder', 'Date', 'Size', ''], teamRows, 'Nothing has been shared here yet.')}</section>`);
+      ${table(cols, ['File', 'From folder', 'Date', 'Size', ''], teamRows, 'Nothing has been shared here yet.', 780)}</section>`);
 }
 
 function viewMy() {
@@ -276,12 +406,12 @@ function viewDesigns() {
   if (!isDesigner()) return viewNotFound();
   const mine = live().filter((f) => f.owner_id === S.me.id && f.scope === 'dept_design');
   const cards = S.depts.map((d) => `<div class="dept"><strong>${esc(d.name)}</strong><span class="small muted">${plural(mine.filter((f) => f.department_id === d.id).length, 'design')} delivered</span><button type="button" class="btn foot" data-act="upload" data-scope="dept_design" data-dept="${d.id}">${I.upload}Upload designs</button></div>`).join('');
-  const rows = expand(mine, (f) => `<div>${fileCell(f, openedLabel(f))}</div><div class="cut muted">${esc(deptName(f.department_id))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
+  const rows = expand(mine, (f) => `<div>${fileCell(f, openedLabel(f))}</div><div class="cut muted">${esc(nodeLabel(fileNode(f)))}</div><div class="cut muted">${esc(f.folder_label || 'General')}</div><div class="muted">${fmtDate(f.created_at)}</div><div class="muted">${fmtSize(f.size_bytes)}</div>${fileActions(f)}`);
   return shell(`
-    <div class="head-text"><div class="eyebrow">${esc(S.me.full_name)}</div><h1>Designs</h1><div class="muted">Upload finished work into a department's Designs area. Only you can add files there; that department and HQ can download them.</div></div>
+    <div class="head-text"><div class="eyebrow">${esc(S.me.full_name)}</div><h1>Designs</h1><div class="muted">Upload finished work into a Designs area: a whole department, one of its regions, or one company line. Only you can add files there; the people of that space and HQ can download them.</div></div>
     <div class="depts">${cards}</div>
     <section class="card"><div class="card-head"><h2>Your deliveries</h2><div class="small muted">Shows whether each file was opened</div></div>
-      ${table('minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) 96px 72px 190px', ['File', 'Department', 'Folder', 'Date', 'Size', ''], rows, 'You have not delivered any designs yet.')}</section>`);
+      ${table('minmax(0,2fr) minmax(0,1fr) minmax(0,1fr) 96px 72px 190px', ['File', 'Delivered to', 'Folder', 'Date', 'Size', ''], rows, 'You have not delivered any designs yet.')}</section>`);
 }
 
 function viewOverview() {
@@ -294,13 +424,13 @@ function viewOverview() {
   }).join('');
   const filters = [['all', 'All'], ...S.depts.map((d) => [d.id, d.name])];
   const people = S.users.filter((u) => u.is_active && u.id !== S.me.id && (S.hqFilter === 'all' || u.department_id === S.hqFilter));
-  const cols = 'minmax(0,1.5fr) minmax(0,1fr) 60px 110px minmax(0,1.1fr) 124px';
+  const cols = 'minmax(0,1.5fr) minmax(0,1fr) minmax(0,1.2fr) 60px 110px minmax(0,1.1fr) 124px';
   const rows = people.map((u) => {
     const own = files.filter((f) => f.owner_id === u.id);
     const fromHq = collapse(sentTo(u.id).filter((f) => superUser(userById(f.owner_id))));
     const pending = fromHq.filter((f) => !partsOf(f).some((c) => openedBy(c.id, u.id))).length;
     const sent = !fromHq.length ? '<span class="muted">None sent</span>' : pending ? `<span class="strong">${pending} not opened yet</span>` : '<span class="muted">All opened</span>';
-    return `<div class="who"><span class="avatar sm" style="width:36px;height:36px;font-size:13px">${esc(initials(u.full_name))}</span><span class="cut" style="font-weight:500">${esc(u.full_name)}</span></div><div class="cut muted">${esc(deptName(u.department_id))}</div><div class="muted">${own.length}</div><div class="muted">${own.length ? fmtDate(own[0].created_at) : 'Never'}</div><div>${sent}</div><div class="acts"><a class="btn" href="#/user/${u.id}">Open folder</a></div>`;
+    return `<div class="who"><span class="avatar sm" style="width:36px;height:36px;font-size:13px">${esc(initials(u.full_name))}</span><span class="cut" style="font-weight:500">${esc(u.full_name)}</span></div><div class="cut muted">${esc(deptName(u.department_id))}</div>${scopeCell(u)}<div class="muted">${own.length}</div><div class="muted">${own.length ? fmtDate(own[0].created_at) : 'Never'}</div><div>${sent}</div><div class="acts"><a class="btn" href="#/user/${u.id}">Open folder</a></div>`;
   });
   const receipts = S.events.filter((e) => e.action === 'download' && e.actor_id !== e.file_owner_id).slice(0, 12)
     .map((e) => `<div class="receipt"><div><span class="strong">${esc(userName(e.actor_id))}</span> downloaded <span style="font-weight:500">${esc(e.file_name)}</span></div><div class="muted">${fmtDate(e.at, true)}</div></div>`).join('');
@@ -309,7 +439,7 @@ function viewOverview() {
       <div class="head-actions"><button type="button" class="btn primary" data-act="upload" data-scope="direct">${I.upload}Send a file</button></div></div>
     <div class="depts">${deptCards}${isAdmin() ? '<button type="button" class="btn dashed" style="min-height:108px;border-radius:12px" data-act="add-dept">+ Add department</button>' : ''}</div>
     <section class="card"><div class="card-head" style="align-items:center"><h2>People</h2><div class="head-actions" style="gap:8px">${filters.map(([id, label]) => `<button type="button" class="pill${S.hqFilter === id ? ' on' : ''}" data-act="hq-filter" data-id="${id}" aria-pressed="${S.hqFilter === id}">${esc(label)}</button>`).join('')}</div></div>
-      ${table(cols, ['Name', 'Department', 'Files', 'Last upload', 'Files sent by HQ', ''], rows, 'No users here yet.')}</section>
+      ${table(cols, ['Name', 'Department', 'Sees', 'Files', 'Last upload', 'Files sent by HQ', ''], rows, 'No users here yet.', 900)}</section>
     <section class="card"><div class="card-head"><h2>Download receipts</h2><div class="small muted">Who downloaded what, newest first</div></div>${receipts || '<div class="empty">No downloads yet.</div>'}</section>`);
 }
 
@@ -355,26 +485,71 @@ function viewAdmin() {
   const roleName = { manager: 'Manager', hq: 'HQ super-user', admin: 'Admin', designer: 'Designer' };
   const rows = S.users.map((u) => {
     const status = !u.is_active ? ['off', 'Deactivated'] : u.must_change_password ? ['temp', 'Temporary password'] : ['', 'Active'];
-    return `<div class="fn"><span class="nm">${esc(u.full_name)}</span><span class="meta">${esc(u.email)}</span></div><div class="cut muted">${esc(deptName(u.department_id))}</div><div class="muted">${esc(roleName[u.role])}</div><div><span class="status ${status[0]}">${status[1]}</span></div><div class="muted">${fmtSize(storage(u.id))}</div>
-      <div class="acts"><button type="button" class="btn" data-act="reset-pw" data-id="${u.id}">New password</button>${u.id === S.me.id ? '' : `<button type="button" class="btn" data-act="toggle-active" data-id="${u.id}">${u.is_active ? 'Deactivate' : 'Reactivate'}</button>`}</div>`;
+    return `<div class="fn"><span class="nm">${esc(u.full_name)}</span><span class="meta">${esc(u.email)}</span></div><div class="fn"><span class="cut muted">${esc(deptName(u.department_id))}</span><span class="meta">${esc(roleName[u.role])}</span></div>${scopeCell(u)}<div><span class="status ${status[0]}">${status[1]}</span></div><div class="muted">${fmtSize(storage(u.id))}</div>
+      <div class="acts"><button type="button" class="btn" data-act="user-form" data-id="${u.id}">Edit</button><button type="button" class="btn" data-act="reset-pw" data-id="${u.id}">New password</button>${u.id === S.me.id ? '' : `<button type="button" class="btn" data-act="toggle-active" data-id="${u.id}">${u.is_active ? 'Deactivate' : 'Reactivate'}</button>`}</div>`;
   });
   const temp = S.temp ? `<div class="temp-box" role="alert"><span>Temporary password for <strong>${esc(S.temp.name)}</strong>:</span><code id="temp-pw">${esc(S.temp.password)}</code><button type="button" class="btn" data-act="copy-temp">Copy</button><span class="small muted" style="flex-basis:100%">Shown once. Send it to them yourself; they must replace it the first time they sign in.</span></div>` : '';
+  const pillRow = (title, items, action, add) => `<div class="dept-list"><h2 style="margin-right:8px">${title}</h2>${items.map((x) => `<span class="dept-pill">${esc(x.name)}</span>`).join('')}<button type="button" class="btn dashed" style="border-radius:999px" data-act="${action}">+ ${add}</button></div>`;
+  const unset = S.users.filter((u) => u.is_active && scopeLabel(u) === 'Department level only').length;
   return shell(`
-    <div class="head-text"><div class="eyebrow">Admin</div><h1>Users</h1><div class="muted">Create accounts, set departments and issue temporary passwords.</div></div>
+    <div class="head"><div class="head-text"><div class="eyebrow">Admin</div><h1>Users</h1><div class="muted">Create accounts, set what each person sees and issue temporary passwords.</div></div>
+      <div class="head-actions"><button type="button" class="btn primary" data-act="user-form" data-id="">${I.users}Add a user</button></div></div>
     ${temp}
-    <section class="card pad"><h2>Add a user</h2>
-      <form class="form-row" id="add-user">
-        <div class="field"><label for="au-name">Full name</label><input class="input" id="au-name" required maxlength="120" autocomplete="off"></div>
-        <div class="field" style="flex-basis:200px"><label for="au-email">Email</label><input class="input" id="au-email" type="email" required autocomplete="off"></div>
-        <div class="field"><label for="au-title">Job title</label><input class="input" id="au-title" maxlength="120" autocomplete="off"></div>
-        <div class="field"><label for="au-dept">Department</label><select class="input" id="au-dept">${S.depts.map((d) => `<option value="${d.id}">${esc(d.name)}</option>`).join('')}</select></div>
-        <div class="field"><label for="au-role">Role</label><select class="input" id="au-role"><option value="manager">Manager</option><option value="designer">Designer</option><option value="hq">HQ super-user</option><option value="admin">Admin</option></select></div>
-        <button type="submit" class="btn primary">Create user</button>
-      </form>
-      <div class="small muted">Creating a user shows a temporary password once for you to send. HQ super-users can see and delete every file. Designers can upload into every department's Designs area.</div></section>
+    ${unset ? `<div class="notice">${I.lock}<span><strong>${peopleCount(unset)}</strong> ${unset === 1 ? 'has' : 'have'} no region or company line yet, so they see the department level only. Press Edit on their row to set it.</span></div>` : ''}
     <section class="card"><div class="card-head"><h2>All users</h2><div class="small muted">${plural(S.users.length, 'user')}</div></div>
-      ${table('minmax(0,1.6fr) minmax(0,1fr) 110px 150px 76px 232px', ['User', 'Department', 'Role', 'Status', 'Storage', ''], rows, 'No users yet.')}</section>
-    <section class="card pad"><div class="dept-list"><h2 style="margin-right:8px">Departments</h2>${S.depts.map((d) => `<span class="dept-pill">${esc(d.name)}</span>`).join('')}<button type="button" class="btn dashed" style="border-radius:999px" data-act="add-dept">+ Add department</button></div></section>`);
+      ${table('minmax(0,1.5fr) minmax(0,1.2fr) minmax(0,1.3fr) 150px 76px 300px', ['User', 'Department and role', 'Sees', 'Status', 'Storage', ''], rows, 'No users yet.', 1040)}</section>
+    <section class="card pad">
+      ${pillRow('Departments', S.depts, 'add-dept', 'Add department')}
+      ${pillRow('Company lines', S.companies, 'add-company', 'Add company line')}
+      ${pillRow('Standard folders', S.sections, 'add-section', 'Add folder')}
+      <div class="small muted">A company line appears under a region once a person is assigned to it. Standard folders appear in every department's From HQ area; only HQ and the admin can upload into them.</div></section>`);
+}
+
+// Add or edit a person: who they are, their department and role, and which region and company lines they see.
+function openUserForm(userId) {
+  const u = userId ? userById(userId) : null;
+  const lines = new Set(u ? companiesOf(u.id) : []);
+  const options = (list, current) => list.map(([value, label]) => `<option value="${esc(value)}"${value === current ? ' selected' : ''}>${esc(label)}</option>`).join('');
+  $dlg2.innerHTML = `<form class="uploader" id="user-form" data-user="${u ? u.id : ''}">
+    <h2>${u ? `Edit ${esc(u.full_name)}` : 'Add a user'}</h2>
+    <div class="grid2">
+      <div class="field"><label for="uf-name">Full name</label><input class="input" id="uf-name" required maxlength="120" autocomplete="off" value="${esc(u?.full_name ?? '')}"></div>
+      <div class="field"><label for="uf-email">Email${u ? ' (cannot be changed)' : ''}</label><input class="input" id="uf-email" type="email" required autocomplete="off" value="${esc(u?.email ?? '')}"${u ? ' disabled' : ''}></div>
+      <div class="field"><label for="uf-title">Job title</label><input class="input" id="uf-title" maxlength="120" autocomplete="off" value="${esc(u?.job_title ?? '')}"></div>
+      <div class="field"><label for="uf-dept">Department</label><select class="input" id="uf-dept">${options(S.depts.map((d) => [d.id, d.name]), u?.department_id)}</select></div>
+      <div class="field"><label for="uf-role">Role</label><select class="input" id="uf-role">${options([['manager', 'Manager'], ['designer', 'Designer'], ['hq', 'HQ super-user'], ['admin', 'Admin']], u?.role ?? 'manager')}</select></div>
+      <div class="field" id="uf-region-field"><label for="uf-region">Region</label><select class="input" id="uf-region">${options([['', 'No region (department level only)'], ['BGD', 'BGD'], ['KRG', 'KRG'], ['ALL', 'All regions']], u?.region ?? '')}</select></div>
+    </div>
+    <fieldset id="uf-lines"><legend>Company lines</legend>
+      <label class="check"><input type="checkbox" id="uf-all"${u?.all_companies ? ' checked' : ''}><span>All company lines</span></label>
+      <div class="checks">${S.companies.map((c) => `<label class="check"><input type="checkbox" name="uf-co" value="${c.id}"${lines.has(c.id) ? ' checked' : ''}><span>${esc(c.name)}</span></label>`).join('')}</div>
+    </fieldset>
+    <div class="small muted" id="uf-note"></div>
+    <div class="up-actions"><button type="submit" class="btn primary">${u ? 'Save changes' : 'Create user'}</button><button type="button" class="btn" data-act="user-form-close">Cancel</button></div>
+  </form>`;
+  paintUserForm();
+  if (!$dlg2.open) $dlg2.showModal();
+}
+
+// Region and company lines apply only to managers of a department that is split by region.
+const userFormScoped = (form) => form.querySelector('#uf-role').value === 'manager' && Boolean(deptById(form.querySelector('#uf-dept').value)?.has_regions);
+
+function paintUserForm() {
+  const form = $dlg2.querySelector('#user-form');
+  if (!form) return;
+  const scoped = userFormScoped(form), role = form.querySelector('#uf-role').value, all = form.querySelector('#uf-all').checked;
+  form.querySelector('#uf-region-field').hidden = !scoped;
+  form.querySelector('#uf-lines').hidden = !scoped;
+  form.querySelectorAll('input[name="uf-co"]').forEach((box) => { box.disabled = all; });
+  form.querySelector('#uf-note').textContent = scoped ? 'The region and company lines decide which region and company folders this person sees. With no region they see the department level only.'
+    : role === 'manager' ? 'This department is not split by region, so everyone in it sees the same files.'
+      : role === 'designer' ? 'Designers can deliver into every department, region and company line, and see only their own files.'
+        : 'HQ super-users and admins see and can delete every file in every department.';
+}
+
+function closeUserForm() {
+  if ($dlg2.open) $dlg2.close();
+  $dlg2.innerHTML = '';
 }
 
 function viewNotFound() {
@@ -418,7 +593,7 @@ function render() {
   const parts = (location.hash || '#/').replace(/^#\/?/, '').split('/').filter(Boolean);
   if (!parts.length) { location.replace(isSuper() ? '#/overview' : isDesigner() ? '#/designs' : `#/dept/${S.me.department_id}`); return; }
   let html;
-  if (parts[0] === 'dept') html = viewDept(parts[1]);
+  if (parts[0] === 'dept') html = viewDept(parseNode(parts));
   else if (parts[0] === 'my') html = viewMy();
   else if (parts[0] === 'overview') html = viewOverview();
   else if (parts[0] === 'designs') html = viewDesigns();
@@ -440,7 +615,7 @@ async function refresh() {
 
 function resetUploader(opts) {
   if (U.busy) return;
-  Object.assign(U, { host: null, title: 'Upload', lock: false, scope: 'private', deptId: null, label: '', files: [] }, opts);
+  Object.assign(U, { host: null, title: 'Upload', lock: false, scope: 'private', deptId: null, region: null, companyId: null, sectionId: null, label: '', files: [] }, opts);
   U.recipients = new Set(opts.recipients ?? []);
 }
 
@@ -524,23 +699,33 @@ function renderUploader() {
   const host = uploaderHost();
   if (!host) return;
   const myDept = deptName(S.me.department_id);
+  const off = U.busy ? ' disabled' : '';
+  const nodes = !U.lock && U.scope === 'dept_member' ? myNodes() : [];
+  const where = nodeLabel({ deptId: U.scope === 'dept_member' ? S.me.department_id : U.deptId, region: U.region, companyId: U.companyId });
   const opt = (value, title, text) => `<label class="opt${U.scope === value ? ' on' : ''}"><input type="radio" name="up-scope" value="${value}"${U.scope === value ? ' checked' : ''}${U.busy ? ' disabled' : ''}><span class="opt-text"><strong>${esc(title)}</strong><span class="small muted">${esc(text)}</span></span></label>`;
+  const whereField = nodes.length < 2 ? '' : `<div class="field"><label for="up-where">Share with</label><select class="input" id="up-where"${off}>${nodes.map((n) => {
+    const value = `${n.region ?? ''}|${n.companyId ?? ''}`;
+    return `<option value="${esc(value)}"${value === `${U.region ?? ''}|${U.companyId ?? ''}` ? ' selected' : ''}>${esc(n.companyId ? `${n.region} · ${companyName(n.companyId)}` : n.region ? `Everyone in ${n.region}` : `Everyone in ${myDept}`)}</option>`;
+  }).join('')}</select></div>`;
   const scopes = U.lock ? '' : `<fieldset><legend>Who can see it?</legend>
     ${opt('private', 'Only me and HQ', 'Stays in My space')}
-    ${opt('dept_member', `Everyone in ${myDept}`, `Goes into the folder with your name in ${myDept} shared`)}
+    ${opt('dept_member', `Everyone in ${myDept}`, myNodes().length > 1 ? 'Goes into the folder with your name. You can narrow it to your region or company line' : `Goes into the folder with your name in ${myDept} shared`)}${whereField}
     ${opt('direct', 'Specific people', 'Any department. Lands in their My space with your name on it')}</fieldset>`;
   const picker = U.scope !== 'direct' ? '' : `<div class="picker"><label class="label" for="up-q">Send to</label>
     <div class="picked">${[...U.recipients].map((id) => `<button type="button" class="person" data-remove="${id}" aria-label="Remove ${esc(userName(id))}"${U.busy ? ' disabled' : ''}>${esc(userName(id))} · ${esc(deptName(userById(id)?.department_id))}${I.x}</button>`).join('')}</div>
     <input class="input" id="up-q" type="text" placeholder="Type a name to add someone" autocomplete="off"${U.busy ? ' disabled' : ''}><div class="suggest" id="up-sug"></div></div>`;
+  const sectionField = !(U.scope === 'dept_hq' && !U.region && S.sections.length) ? '' : `<div class="field"><label for="up-section">Folder</label><select class="input" id="up-section"${off}><option value="">General (no folder)</option>${S.sections.map((x) => `<option value="${x.id}"${U.sectionId === x.id ? ' selected' : ''}>${esc(x.name)}</option>`).join('')}</select></div>`;
+  const deliver = !(U.scope === 'dept_design' && deptById(U.deptId)?.has_regions) ? '' : `<div class="grid2"><div class="field"><label for="up-region">Deliver to</label><select class="input" id="up-region"${off}><option value="">Whole department</option>${REGIONS.map((r) => `<option value="${r}"${U.region === r ? ' selected' : ''}>${r} only</option>`).join('')}</select></div>
+    ${U.region ? `<div class="field"><label for="up-company">Company line</label><select class="input" id="up-company"${off}><option value="">Everyone in ${esc(U.region)}</option>${linesOf(U.deptId, U.region).map((c) => `<option value="${c.id}"${U.companyId === c.id ? ' selected' : ''}>${esc(c.name)}</option>`).join('')}</select></div>` : ''}</div>`;
   const labels = [...new Set(S.files.filter((f) => f.scope === 'dept_design' && f.department_id === U.deptId && f.folder_label).map((f) => f.folder_label))];
   const labelField = U.scope !== 'dept_design' ? '' : `<div class="field"><label for="up-label">Folder name (optional)</label><input class="input" id="up-label" maxlength="60" list="up-labels" autocomplete="off" placeholder="For example: Ramadan campaign" value="${esc(U.label)}"${U.busy ? ' disabled' : ''}><datalist id="up-labels">${labels.map((l) => `<option value="${esc(l)}"></option>`).join('')}</datalist></div>`;
   const groupRows = uploadGroups().map((g) => `<div class="upfile"><span class="cut">${I.folder} ${esc(g.name)} <span class="muted">· ${plural(g.count, 'file')} · ${fmtSize(g.total)}</span></span><span class="muted" id="up-gs-${g.id}">${esc(groupState(g))}</span><div class="bar"><i id="up-gb-${g.id}" style="width:${groupPct(g)}%"></i></div></div>`).join('');
   const fileRows = U.files.map((f, i) => (f.bundleId ? '' : `<div class="upfile"><span class="cut">${esc(f.file.name)} <span class="muted">· ${fmtSize(f.file.size)}</span></span><span class="muted" id="up-s-${i}">${esc(f.state)}</span><div class="bar"><i id="up-b-${i}" style="width:${f.pct}%"></i></div></div>`)).join('');
-  const lockNote = !U.lock ? '' : `<div class="notice">${I.lock}<span>${esc(U.scope === 'dept_hq' ? `Everyone in ${deptName(U.deptId)} and HQ will see these files under From HQ.` : U.scope === 'dept_design' ? `Everyone in ${deptName(U.deptId)} and HQ can download these files from Designs. Only designers can upload there.` : U.scope === 'dept_member' ? `Everyone in ${myDept} and HQ will see these files in your folder.` : 'Only the people you choose, you and HQ will see these files.')}</span></div>`;
+  const lockNote = !U.lock ? '' : `<div class="notice">${I.lock}<span>${esc(U.scope === 'dept_hq' ? `Everyone in ${where} and HQ will see these files under From HQ.` : U.scope === 'dept_design' ? `Everyone in ${where} and HQ can download these files from Designs. Only designers can upload there.` : U.scope === 'dept_member' ? `Everyone in ${where} and HQ will see these files in your folder.` : 'Only the people you choose, you and HQ will see these files.')}</span></div>`;
   host.innerHTML = `${U.host === 'dialog' ? '<div class="uploader">' : ''}<h2>${esc(U.title)}</h2>
     <label class="drop" id="up-drop"><input type="file" id="up-input" multiple hidden${U.busy ? ' disabled' : ''}>${svg('<path d="M12 16V5"></path><path d="M7 9l5-5 5 5"></path><path d="M5 20h14"></path>', 28)}<span style="font-weight:500">Drop files or folders here</span><span class="pick-row"><span class="btn">Choose files</span><button type="button" class="btn" id="up-dir-btn"${U.busy ? ' disabled' : ''}>Choose folder</button></span><span class="small muted">No size limit. Large files upload in parts and retry if the connection drops.</span></label>
     <input type="file" id="up-dir" webkitdirectory multiple hidden>
-    ${groupRows}${fileRows}${lockNote}${labelField}${scopes}${picker}
+    ${groupRows}${fileRows}${lockNote}${sectionField}${deliver}${labelField}${scopes}${picker}
     <div class="up-actions"><button type="button" class="btn primary" id="up-go"${U.busy || !U.files.length ? ' disabled' : ''}>${U.busy ? 'Uploading…' : 'Upload'}</button>${U.files.length && !U.busy ? '<button type="button" class="btn" id="up-clear">Clear</button>' : ''}${U.host === 'dialog' ? `<button type="button" class="btn" id="up-close"${U.busy ? ' disabled' : ''}>Close</button>` : ''}</div>${U.host === 'dialog' ? '</div>' : ''}`;
 
   host.querySelector('#up-input').addEventListener('change', (e) => addPickedFiles([...e.target.files].map((file) => ({ file, path: file.name }))));
@@ -551,7 +736,11 @@ function renderUploader() {
   drop.addEventListener('dragover', (e) => { e.preventDefault(); drop.classList.add('over'); });
   drop.addEventListener('dragleave', () => drop.classList.remove('over'));
   drop.addEventListener('drop', (e) => { e.preventDefault(); drop.classList.remove('over'); if (!U.busy) addDropped(e.dataTransfer); });
-  host.querySelectorAll('input[name="up-scope"]').forEach((r) => r.addEventListener('change', () => { U.scope = r.value; renderUploader(); }));
+  host.querySelectorAll('input[name="up-scope"]').forEach((r) => r.addEventListener('change', () => { U.scope = r.value; U.region = null; U.companyId = null; renderUploader(); }));
+  host.querySelector('#up-where')?.addEventListener('change', (e) => { const [region, company] = e.target.value.split('|'); U.region = region || null; U.companyId = company || null; });
+  host.querySelector('#up-section')?.addEventListener('change', (e) => { U.sectionId = e.target.value || null; });
+  host.querySelector('#up-region')?.addEventListener('change', (e) => { U.region = e.target.value || null; U.companyId = null; renderUploader(); });
+  host.querySelector('#up-company')?.addEventListener('change', (e) => { U.companyId = e.target.value || null; renderUploader(); });
   host.querySelectorAll('[data-remove]').forEach((b) => b.addEventListener('click', () => { U.recipients.delete(b.dataset.remove); renderUploader(); }));
   const q = host.querySelector('#up-q');
   if (q) {
@@ -635,6 +824,11 @@ async function runUploads() {
   if (U.scope === 'direct' && !U.recipients.size) { toast('Choose at least one person to send to.', true); return; }
   const options = { scope: U.scope };
   if (U.scope === 'dept_hq' || U.scope === 'dept_design') options.departmentId = U.deptId;
+  if (U.scope === 'dept_hq' || U.scope === 'dept_design' || U.scope === 'dept_member') {
+    if (U.region) options.region = U.region;
+    if (U.region && U.companyId) options.companyId = U.companyId;
+  }
+  if (U.scope === 'dept_hq' && !U.region && U.sectionId) options.sectionId = U.sectionId;
   if (U.scope === 'dept_design' && U.label.trim()) options.folderLabel = U.label.trim();
   if (U.scope === 'direct') options.recipientIds = [...U.recipients];
   U.busy = true;
@@ -722,12 +916,26 @@ async function act(el) {
       case 'restore-bundle': await api('bundle-restore', { bundleId: id }); toast('Folder restored.'); await refresh(); break;
       case 'purge-bundle': if (confirm('Delete this folder and its files forever? This cannot be undone.')) { el.disabled = true; let r; do { r = await api('bundle-purge', { bundleId: id }); } while (r.remaining > 0); toast('Folder deleted forever.'); await refresh(); } break;
       case 'folder': S.folder = id || null; render(); break;
+      case 'section': S.sec = id || 'all'; render(); break;
+      case 'user-form': openUserForm(id); break;
+      case 'user-form-close': closeUserForm(); break;
+      case 'add-company': {
+        const lineName = prompt('Name of the new company line:');
+        if (lineName && lineName.trim()) { await api('admin-add-company', { name: lineName.trim() }); toast('Company line added.'); await refresh(); }
+        break;
+      }
+      case 'add-section': {
+        const folderName = prompt('Name of the new standard folder (it appears in every department):');
+        if (folderName && folderName.trim()) { await api('admin-add-section', { name: folderName.trim() }); toast('Folder added.'); await refresh(); }
+        break;
+      }
       case 'hq-filter': S.hqFilter = id; render(); break;
       case 'upload': {
         const scope = el.dataset.scope;
-        if (scope === 'dept_hq') openUploadDialog({ title: `Upload for ${deptName(el.dataset.dept)}`, lock: true, scope, deptId: el.dataset.dept });
-        else if (scope === 'dept_design') openUploadDialog({ title: `Upload designs for ${deptName(el.dataset.dept)}`, lock: true, scope, deptId: el.dataset.dept });
-        else if (scope === 'dept_member') openUploadDialog({ title: 'Upload to my folder', lock: true, scope });
+        const at = { deptId: el.dataset.dept || null, region: el.dataset.region || null, companyId: el.dataset.company || null };
+        if (scope === 'dept_hq') openUploadDialog({ title: `Upload for ${nodeLabel(at)}`, lock: true, scope, ...at, sectionId: el.dataset.section || null });
+        else if (scope === 'dept_design') openUploadDialog({ title: `Upload designs for ${deptName(at.deptId)}`, lock: true, scope, deptId: at.deptId });
+        else if (scope === 'dept_member') openUploadDialog({ title: 'Upload to my folder', lock: true, scope, region: at.region, companyId: at.companyId });
         else openUploadDialog({ title: 'Send a file', lock: true, scope: 'direct', recipients: el.dataset.user ? [el.dataset.user] : [] });
         break;
       }
@@ -766,12 +974,21 @@ document.addEventListener('submit', async (e) => {
       const { error } = await sb.auth.signInWithPassword({ email: S.me.email, password: pw });
       if (error) { await sb.auth.signOut(); viewSignIn('Password saved. Sign in with your new password.'); return; }
       await enter((await sb.auth.getUser()).data.user);
-    } else if (form.id === 'add-user') {
-      const fullName = form.querySelector('#au-name').value.trim();
-      const r = await api('admin-create-user', { fullName, email: form.querySelector('#au-email').value.trim(), jobTitle: form.querySelector('#au-title').value.trim(), departmentId: form.querySelector('#au-dept').value, role: form.querySelector('#au-role').value });
-      S.temp = { name: fullName, password: r.tempPassword };
+    } else if (form.id === 'user-form') {
+      const userId = form.dataset.user, scoped = userFormScoped(form), all = scoped && form.querySelector('#uf-all').checked;
+      const fullName = form.querySelector('#uf-name').value.trim();
+      const person = {
+        fullName, jobTitle: form.querySelector('#uf-title').value.trim(), departmentId: form.querySelector('#uf-dept').value, role: form.querySelector('#uf-role').value,
+        region: scoped ? form.querySelector('#uf-region').value : '', allCompanies: all,
+        companyIds: scoped && !all ? [...form.querySelectorAll('input[name="uf-co"]:checked')].map((box) => box.value) : [],
+      };
+      if (userId) { await api('admin-update-user', { userId, ...person }); toast('Saved.'); } else {
+        const r = await api('admin-create-user', { email: form.querySelector('#uf-email').value.trim(), ...person });
+        S.temp = { name: fullName, password: r.tempPassword };
+      }
+      closeUserForm();
       await refresh();
-      window.scrollTo(0, 0);
+      if (!userId) window.scrollTo(0, 0);
     }
   } catch (err) {
     if (form.id === 'setpw') viewSetPassword(err.message); else toast(err.message || 'Something went wrong.', true);
@@ -787,6 +1004,8 @@ document.addEventListener('input', (e) => {
 });
 
 $dlg.addEventListener('cancel', (e) => { e.preventDefault(); closeDialog(); });
+$dlg2.addEventListener('close', () => { $dlg2.innerHTML = ''; });
+$dlg2.addEventListener('change', (e) => { if (['uf-dept', 'uf-role', 'uf-all'].includes(e.target.id)) paintUserForm(); });
 window.addEventListener('hashchange', () => { if (S.me && !S.me.must_change_password) { S.temp = location.hash === '#/admin' ? S.temp : null; render(); window.scrollTo(0, 0); } });
 window.addEventListener('beforeunload', (e) => { if (U.busy) { e.preventDefault(); e.returnValue = ''; } });
 
@@ -814,7 +1033,7 @@ async function enter(user) {
 }
 
 sb.auth.onAuthStateChange((event, session) => {
-  if (event === 'SIGNED_OUT') { Object.assign(S, { user: null, me: null, files: [], users: [], events: [], recips: [], temp: null }); if ($dlg.open) $dlg.close(); viewSignIn(); return; }
+  if (event === 'SIGNED_OUT') { Object.assign(S, { user: null, me: null, files: [], users: [], events: [], recips: [], temp: null }); if ($dlg.open) $dlg.close(); closeUserForm(); viewSignIn(); return; }
   if (event === 'INITIAL_SESSION' && !session) { viewSignIn(); return; }
   if ((event === 'SIGNED_IN' || event === 'INITIAL_SESSION') && session?.user && (!S.me || S.me.id !== session.user.id)) {
     // Defer: Supabase asks callers not to await its own client inside this callback.
