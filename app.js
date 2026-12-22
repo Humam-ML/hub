@@ -1082,7 +1082,7 @@ async function act(el) {
   const { act: name, id } = el.dataset;
   try {
     switch (name) {
-      case 'signout': await sb.auth.signOut(); break;
+      case 'signout': await sb.auth.signOut({ scope: 'local' }); break;      // this browser only: the connector and other devices stay signed in
       case 'download': {
         el.disabled = true;
         const { url } = await api('download', { fileId: id });

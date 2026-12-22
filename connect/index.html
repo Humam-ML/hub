@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<meta name="referrer" content="no-referrer">
+<title>Connect Claude to Qimma Hub</title>
+<link rel="icon" type="image/png" href="../assets/favicon.png">
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+<link rel="stylesheet" href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=Poppins:wght@500;600;700&display=swap">
+<link rel="stylesheet" href="../styles.css?v=20261222a">
+<style>
+.consent { min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 32px 20px; }
+.consent-box { width: 100%; max-width: 440px; background: #fff; border: 1px solid var(--line); border-radius: 12px; padding: 32px; display: flex; flex-direction: column; gap: 20px; }
+.consent-box img { height: 44px; align-self: flex-start; }
+.consent-box h1 { font-size: 24px; line-height: 1.25; }
+.consent-box p, .consent-box ul { margin: 0; line-height: 1.5; }
+.consent-box ul { padding-left: 20px; display: flex; flex-direction: column; gap: 6px; }
+.consent-box .btn, .consent-box .input { min-height: 48px; width: 100%; }
+.consent-box form, .consent-actions { display: flex; flex-direction: column; gap: 12px; }
+.consent-who { border-top: 1px solid var(--line-soft); padding-top: 16px; color: var(--muted); font-size: 13px; }
+.consent-error { color: #A3261B; font-weight: 500; }
+</style>
+</head>
+<body>
+<main class="consent"><div class="consent-box" id="box"><p class="muted">One moment…</p></div></main>
+<noscript><p class="boot">This page needs JavaScript to run.</p></noscript>
+<script type="module" src="connect.js?v=20261222a"></script>
+</body>
+</html>
