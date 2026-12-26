@@ -301,6 +301,7 @@ const I = {
   link: svg('<path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"></path><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"></path>', 16),
   clock: svg('<circle cx="12" cy="12" r="8.5"></circle><path d="M12 7.5V12l3 2"></path>', 16),
   data: svg('<ellipse cx="12" cy="6" rx="7" ry="3"></ellipse><path d="M5 6v6c0 1.7 3.1 3 7 3s7-1.3 7-3V6"></path><path d="M5 12v6c0 1.7 3.1 3 7 3s7-1.3 7-3v-6"></path>'),
+  chart: svg('<path d="M4 20h16"></path><path d="M7 16v-5"></path><path d="M12 16V6"></path><path d="M17 16V9"></path>'),
 };
 
 // ------------------------------------------------------------------ shared pieces
@@ -366,13 +367,16 @@ function shell(content) {
   const newCount = collapse(sentTo(me.id)).filter(isNewForMe).length;
   const badge = newCount ? `<span class="chip new count">${newCount} new</span>` : '';
   const dataLink = dataNav() ? link('#/data', 'My data', I.data) : ''; // shown once the person has data files; always for the admin
+  // The dashboard is its own site next to the hub (alkima-higen.com/dashboard): it uses the same sign-in and draws the person's own
+  // figures from their data folder. A plain link that leaves the hub; shown to the same people as "My data".
+  const dashLink = dataNav() ? link('../dashboard/', 'Dashboard', I.chart) : '';
   let nav;
   if (isSuper()) {
-    nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${dataLink}${link('#/links', 'Outside links', I.link)}${link('#/bin', 'Recycle bin', I.bin)}</div>
+    nav = `<div class="nav"><div class="nav-title">HQ</div>${link('#/overview', 'Overview', I.grid)}${link('#/my', 'My space', I.user, badge)}${dataLink}${dashLink}${link('#/links', 'Outside links', I.link)}${link('#/bin', 'Recycle bin', I.bin)}</div>
       <div class="nav"><div class="nav-title">Departments</div>${S.depts.map((d) => tree(d.id, d.name)).join('')}</div>
       ${isAdmin() ? `<div class="nav"><div class="nav-title">Admin</div>${link('#/admin', 'Users', I.users)}</div>` : ''}`;
   } else {
-    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${tree(me.department_id, `${deptName(me.department_id)} shared`)}${link('#/my', 'My space', I.user, badge)}${dataLink}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
+    nav = `<div class="nav"><div class="nav-title">Your spaces</div>${isDesigner() ? link('#/designs', 'Designs', I.upload) : ''}${tree(me.department_id, `${deptName(me.department_id)} shared`)}${link('#/my', 'My space', I.user, badge)}${dataLink}${dashLink}${link('#/bin', 'Recycle bin', I.bin)}</div>`;
   }
   const roleLabel = me.role === 'admin' ? 'Admin' : me.role === 'hq' ? 'HQ' : (me.job_title || (me.role === 'designer' ? 'Designer' : deptName(me.department_id)));
   return `<div class="shell"><nav class="side" aria-label="Main">
